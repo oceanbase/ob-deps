@@ -177,7 +177,7 @@ extern "C" {
 // control plane now JSON, ordinary schema/predicate/stat/split evolution does NOT
 // require a bump. The plugin returns NULL for a mismatched version.
 // v2: add ob file scan support
-#define OB_EXT_TABLE_PLUGIN_ABI_VERSION 2
+#define OB_EXT_TABLE_PLUGIN_ABI_VERSION 3
 
 // =============================================================================
 // The PROTOCOL plane lives in ob_external_table_protocol.h (included by bare
