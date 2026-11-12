@@ -61,7 +61,8 @@ public:
       const std::map<std::string, std::string> &option_overrides,
       bool partition_filter_applied,
       const ObExtTableHostApi *host,
-      std::string &tasks_json);
+      std::string &tasks_json,
+      bool force_sdk = false);
 };
 
 }  // namespace ob_ext_paimon

@@ -1,0 +1,176 @@
+--- a/src/paimon/common/types/data_type.h
++++ b/src/paimon/common/types/data_type.h
+@@ -37,6 +37,8 @@
+ 
+ class DataType : public Jsonizable<DataType> {
+  public:
++    static constexpr char VARCHAR_LENGTH_METADATA_KEY[] = "paimon.varchar.length";
++    static constexpr char CHAR_LENGTH_METADATA_KEY[] = "paimon.char.length";
+     static std::unique_ptr<DataType> Create(
+         const std::shared_ptr<arrow::DataType>& type, bool nullable,
+         const std::shared_ptr<const arrow::KeyValueMetadata>& metadata);
+--- a/src/paimon/common/types/data_type.cpp
++++ b/src/paimon/common/types/data_type.cpp
+@@ -104,6 +104,14 @@
+         case arrow::Type::type::DOUBLE:
+             return "DOUBLE";
+         case arrow::Type::type::STRING:
++            if (metadata_ && metadata_->Contains(VARCHAR_LENGTH_METADATA_KEY)) {
++                return fmt::format("VARCHAR({})",
++                                   metadata_->Get(VARCHAR_LENGTH_METADATA_KEY).ValueOrDie());
++            }
++            if (metadata_ && metadata_->Contains(CHAR_LENGTH_METADATA_KEY)) {
++                return fmt::format("CHAR({})",
++                                   metadata_->Get(CHAR_LENGTH_METADATA_KEY).ValueOrDie());
++            }
+             return "STRING";
+         case arrow::Type::type::BINARY:
+             return "BYTES";
+--- a/src/paimon/common/types/data_type_json_parser.cpp
++++ b/src/paimon/common/types/data_type_json_parser.cpp
+@@ -33,6 +33,7 @@
+ #include "paimon/common/data/blob_utils.h"
+ #include "paimon/common/data/variant/variant_type_utils.h"
+ #include "paimon/common/types/data_field.h"
++#include "paimon/common/types/data_type.h"
+ #include "paimon/common/utils/date_time_utils.h"
+ #include "paimon/common/utils/rapidjson_util.h"
+ #include "paimon/common/utils/string_utils.h"
+@@ -89,6 +90,8 @@
+ struct AtomicTypeAttributes {
+     bool is_blob = false;
+     bool is_variant = false;
++    int32_t varchar_length = -1;
++    int32_t char_length = -1;
+ };
+ 
+ // nullptr is returned in the case of parsing failed
+@@ -244,7 +247,7 @@
+     Result<std::shared_ptr<arrow::DataType>> ParseTypeByKeyword(AtomicTypeAttributes* attributes);
+     Result<int32_t> ParseStringLength();
+     template <typename T>
+-    Result<std::shared_ptr<arrow::DataType>> ParseStringType();
++    Result<std::shared_ptr<arrow::DataType>> ParseStringType(int32_t* track_length);
+     Result<std::shared_ptr<arrow::DataType>> ParseDecimalType();
+     Result<std::shared_ptr<arrow::DataType>> ParseDoubleType();
+     Result<std::shared_ptr<arrow::DataType>> ParseTimestampType();
+@@ -256,6 +259,8 @@
+     std::vector<Token> tokens_;
+     int32_t last_valid_token_ = -1;
+     int32_t current_token_ = -1;
++    int32_t varchar_length_ = -1;
++    int32_t char_length_ = -1;
+ };
+ 
+ Result<std::shared_ptr<arrow::DataType>> ParseAtomicType(const std::string& str, bool* nullable,
+@@ -393,6 +398,8 @@
+         PAIMON_RETURN_NOT_OK(NextToken());
+         return Status::Invalid(fmt::format("Unexpected token: {}", GetToken().value));
+     }
++    attributes->varchar_length = varchar_length_;
++    attributes->char_length = char_length_;
+     return type;
+ }
+ 
+@@ -484,11 +491,12 @@
+     PAIMON_RETURN_NOT_OK(NextToken(TokenType::KEYWORD));
+     switch (TokenAsKeyword()) {
+         case Keyword::CHAR:
++            return ParseStringType<arrow::StringType>(&char_length_);
+         case Keyword::VARCHAR:
+-            return ParseStringType<arrow::StringType>();
++            return ParseStringType<arrow::StringType>(&varchar_length_);
+         case Keyword::BINARY:
+         case Keyword::VARBINARY:
+-            return ParseStringType<arrow::BinaryType>();
++            return ParseStringType<arrow::BinaryType>(nullptr);
+         case Keyword::BYTES:
+             return arrow::binary();
+         case Keyword::BLOB: {
+@@ -550,8 +558,14 @@
+ }
+ 
+ template <typename T>
+-Result<std::shared_ptr<arrow::DataType>> TokenParser::ParseStringType() {
+-    PAIMON_ASSIGN_OR_RAISE([[maybe_unused]] int32_t length, ParseStringLength());
++Result<std::shared_ptr<arrow::DataType>> TokenParser::ParseStringType(int32_t* track_length) {
++    PAIMON_ASSIGN_OR_RAISE(int32_t length, ParseStringLength());
++    if (length == 0) {
++        return Status::Invalid("VARCHAR length must be positive");
++    }
++    if (track_length != nullptr) {
++        *track_length = length < 0 ? 1 : length;
++    }
+     return std::make_shared<T>();
+ }
+ 
+@@ -640,6 +654,14 @@
+         return BlobUtils::ToArrowField(name, nullable);
+     } else if (attributes.is_variant) {
+         return VariantTypeUtils::ToArrowField(name, nullable);
++    } else if (attributes.varchar_length > 0) {
++        auto metadata = arrow::KeyValueMetadata::Make(
++            {DataType::VARCHAR_LENGTH_METADATA_KEY}, {std::to_string(attributes.varchar_length)});
++        return arrow::field(name, type, nullable, metadata);
++    } else if (attributes.char_length > 0) {
++        auto metadata = arrow::KeyValueMetadata::Make(
++            {DataType::CHAR_LENGTH_METADATA_KEY}, {std::to_string(attributes.char_length)});
++        return arrow::field(name, type, nullable, metadata);
+     } else {
+         return arrow::field(name, type, nullable);
+     }
+--- a/src/paimon/common/types/data_type_json_parser_test.cpp
++++ b/src/paimon/common/types/data_type_json_parser_test.cpp
+@@ -24,6 +24,7 @@
+ 
+ #include "gtest/gtest.h"
+ #include "paimon/common/data/variant/variant_type_utils.h"
++#include "paimon/common/types/data_field.h"
+ #include "paimon/common/utils/date_time_utils.h"
+ #include "paimon/status.h"
+ #include "paimon/testing/utils/testharness.h"
+@@ -126,6 +127,7 @@
+         {"VARBINARY", arrow::binary()},
+         {"VARBINARY(10)", arrow::binary()},
+         {"CHAR(1)", arrow::utf8()},
++        {"CHAR(300)", arrow::utf8()},
+         {"VARCHAR(2147483647)", arrow::utf8()},
+     };
+ 
+@@ -139,6 +141,19 @@
+         ASSERT_OK_AND_ASSIGN(std::shared_ptr<arrow::Field> field,
+                              DataTypeJsonParser::ParseType("field_name", value));
+         ASSERT_TRUE(field->type()->Equals(test_case.second));
++        if (type_str == "STRING" || type_str == "VARCHAR" || type_str == "VARCHAR(10)" ||
++            type_str == "VARCHAR(2147483647)" || type_str == "CHAR" ||
++            type_str == "CHAR(10)" || type_str == "CHAR(300)") {
++            DataField data_field(0, field);
++            rapidjson::Document serialized;
++            auto json = data_field.ToJson(&serialized.GetAllocator());
++            ASSERT_TRUE(json.IsObject());
++            ASSERT_TRUE(json.HasMember("type"));
++            const std::string expected = type_str == "VARCHAR" ? "VARCHAR(1)"
++                                : type_str == "CHAR"    ? "CHAR(1)"
++                                                          : type_str;
++            ASSERT_STREQ(json["type"].GetString(), expected.c_str());
++        }
+     }
+ 
+     // VARIANT parses to a variant-marked struct<value, metadata> field.
+@@ -155,6 +170,16 @@
+     // Invalid case
+     {
+         rapidjson::Document invalid_doc;
++        rapidjson::Value value("VARCHAR(0)", invalid_doc.GetAllocator());
++        ASSERT_NOK(DataTypeJsonParser::ParseType("field_name", value));
++    }
++    {
++        rapidjson::Document invalid_doc;
++        rapidjson::Value value("CHAR(0)", invalid_doc.GetAllocator());
++        ASSERT_NOK(DataTypeJsonParser::ParseType("field_name", value));
++    }
++    {
++        rapidjson::Document invalid_doc;
+         rapidjson::Value value("VARCHAR(test)", invalid_doc.GetAllocator());
+         ASSERT_NOK(DataTypeJsonParser::ParseType("field_name", value));
+     }

@@ -121,6 +121,13 @@ class ObHostExecutor final : public paimon::Executor {
 
   void ShutdownNow() override {}
 
+  uint32_t GetThreadNum() const override
+  {
+    const int32_t count = host_ != nullptr && host_->executor.exec_thread_count != nullptr
+        ? host_->executor.exec_thread_count(host_->ctx) : 1;
+    return count > 0 ? static_cast<uint32_t>(count) : 1;
+  }
+
  private:
   const ObExtTableHostApi* host_;
 };
@@ -168,42 +175,47 @@ class ObHostInputStream final : public paimon::InputStream {
     return pos;
   }
 
-  paimon::Result<int32_t> Read(char* buffer, uint32_t size) override
+  paimon::Result<int64_t> Read(char* buffer, int64_t size) override
   {
+    paimon::Result<int64_t> result = 0;
     if (closed_) {
-      return paimon::Status::IOError("stream is closed");
+      result = paimon::Status::IOError("stream is closed");
+    } else if (size < 0) {
+      result = paimon::Status::Invalid("negative read size");
+    } else if (host_ == nullptr || host_->io.file_read == nullptr) {
+      result = paimon::Status::NotImplemented("host file_read missing");
+    } else {
+      const int64_t n = host_->io.file_read(host_->ctx, stream_, buffer, size);
+      if (n < 0 || n > size) {
+        result = paimon::Status::IOError("host file_read failed");
+      } else {
+        result = n;
+      }
     }
-    if (host_ == nullptr || host_->io.file_read == nullptr) {
-      return paimon::Status::NotImplemented("host file_read missing");
-    }
-    const int64_t n = host_->io.file_read(host_->ctx, stream_, buffer, size);
-    if (n < 0 || n > std::numeric_limits<int32_t>::max()) {
-      return paimon::Status::IOError("host file_read failed");
-    }
-    return static_cast<int32_t>(n);
+    return result;
   }
 
-  paimon::Result<int32_t> Read(char* buffer, uint32_t size, uint64_t offset) override
+  paimon::Result<int64_t> Read(char* buffer, int64_t size, int64_t offset) override
   {
     if (closed_) {
       return paimon::Status::IOError("stream is closed");
     }
-    if (offset > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-      return paimon::Status::Invalid("read offset is too large");
+    if (size < 0 || offset < 0) {
+      return paimon::Status::Invalid("negative read size or offset");
     }
     if (host_ != nullptr && host_->io.file_read_at != nullptr) {
       const int64_t n = host_->io.file_read_at(host_->ctx, stream_, buffer, size,
-                                           static_cast<int64_t>(offset));
-      if (n < 0 || n > std::numeric_limits<int32_t>::max()) {
+                                           offset);
+      if (n < 0 || n > size) {
         return paimon::Status::IOError("host file_read_at failed");
       }
-      return static_cast<int32_t>(n);
+      return n;
     }
     const auto saved = GetPos();
     if (!saved.ok()) {
       return saved.status();
     }
-    paimon::Status st = Seek(static_cast<int64_t>(offset), paimon::FS_SEEK_SET);
+    paimon::Status st = Seek(offset, paimon::FS_SEEK_SET);
     if (!st.ok()) {
       return st;
     }
@@ -218,7 +230,7 @@ class ObHostInputStream final : public paimon::InputStream {
     return n;
   }
 
-  void ReadAsync(char* buffer, uint32_t size, uint64_t offset,
+  void ReadAsync(char* buffer, int64_t size, int64_t offset,
                  std::function<void(paimon::Status)>&& callback) override
   {
     auto n = Read(buffer, size, offset);
@@ -227,7 +239,7 @@ class ObHostInputStream final : public paimon::InputStream {
 
   paimon::Result<std::string> GetUri() const override { return std::string(); }
 
-  paimon::Result<uint64_t> Length() const override
+  paimon::Result<int64_t> Length() const override
   {
     if (closed_) {
       return paimon::Status::IOError("stream is closed");
@@ -239,7 +251,7 @@ class ObHostInputStream final : public paimon::InputStream {
     if (len < 0) {
       return paimon::Status::IOError("host file_length failed");
     }
-    return static_cast<uint64_t>(len);
+    return len;
   }
 
   paimon::Status Close() override
@@ -260,18 +272,18 @@ class ObHostInputStream final : public paimon::InputStream {
 
 class ObHostFileStatus final : public paimon::FileStatus {
  public:
-  ObHostFileStatus(std::string path, uint64_t len, int64_t mod_time, bool is_dir)
+  ObHostFileStatus(std::string path, int64_t len, int64_t mod_time, bool is_dir)
       : path_(std::move(path)), len_(len), mod_time_(mod_time), is_dir_(is_dir)
   {}
 
-  uint64_t GetLen() const override { return len_; }
+  int64_t GetLen() const override { return len_; }
   bool IsDir() const override { return is_dir_; }
   std::string GetPath() const override { return path_; }
   int64_t GetModificationTime() const override { return mod_time_; }
 
  private:
   std::string path_;
-  uint64_t len_;
+  int64_t len_;
   int64_t mod_time_;
   bool is_dir_;
 };
@@ -349,7 +361,7 @@ class ObHostFileSystem final : public paimon::FileSystem {
         st = paimon::Status::IOError("host file_status returned invalid metadata");
       } else {
         file_status = std::make_unique<ObHostFileStatus>(
-            path, static_cast<uint64_t>(size), mod_time, is_dir != 0);
+            path, size, mod_time, is_dir != 0);
       }
     }
     if (st.ok()) {
@@ -438,7 +450,7 @@ class ObHostFileSystem final : public paimon::FileSystem {
           content->resize(static_cast<size_t>(len.value()));
           if (!content->empty()) {
             auto n = stream.value()->Read(&(*content)[0],
-                                          static_cast<uint32_t>(content->size()));
+                                          len.value());
             if (!n.ok()) {
               st = n.status();
             } else {
