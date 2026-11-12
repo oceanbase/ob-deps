@@ -42,6 +42,7 @@
 #include "paimon/memory/memory_pool.h"
 #include "paimon/predicate/literal.h"
 #include "paimon/predicate/predicate_builder.h"
+#include "paimon/predicate/predicate_utils.h"
 #include "paimon/read_context.h"
 #include "paimon/reader/batch_reader.h"
 #include "paimon/result.h"
@@ -267,9 +268,12 @@ std::string json_value_to_string(const rapidjson::Value& v)
 }
 
 int parse_options_json(const char* options_json, std::map<std::string, std::string>& options,
-                       const ObExtTableHostApi* host)
+                       const ObExtTableHostApi* host, bool *force_sdk = nullptr)
 {
   int ret = OB_EXT_SUCCESS;
+  if (force_sdk != nullptr) {
+    *force_sdk = false;
+  }
   options.clear();
   if (!is_empty_json(options_json)) {
     rapidjson::Document doc;
@@ -301,7 +305,20 @@ int parse_options_json(const char* options_json, std::map<std::string, std::stri
                   ret = OB_EXT_INVALID_ARGUMENT;
                 } else {
                   const std::string ikey(inner->name.GetString(), inner->name.GetStringLength());
-                  options[ikey] = json_value_to_string(inner->value);
+                  if (ikey == "paimon.force-sdk-reader") {
+                    // Only planning requests interpretation, before string conversion.
+                    // Reader options independently drop this private key.
+                    if (force_sdk != nullptr) {
+                      if (!inner->value.IsBool()) {
+                        ret = OB_EXT_INVALID_ARGUMENT;
+                        OBEXT_LOG_WARN(host, "paimon.force-sdk-reader must be boolean");
+                      } else {
+                        *force_sdk = inner->value.GetBool();
+                      }
+                    }
+                  } else {
+                    options[ikey] = json_value_to_string(inner->value);
+                  }
                 }
               }
             }
@@ -504,6 +521,9 @@ int decode_paimon_split_bytes(const char* task_json, int32_t task_len,
 //   paimon "DECIMAL(p, s)"                          -> ext_type DECIMAL + precision/scale
 //   paimon "TIMESTAMP(p)"                           -> ext_type DATETIME + precision (tz-agnostic)
 //   paimon "TIMESTAMP(p) WITH LOCAL TIME ZONE"      -> ext_type TIMESTAMP + precision (instant)
+//   paimon "STRING"                                 -> ext_type STRING (unbounded)
+//   paimon "CHAR(n)"                                 -> stepwise degrade (see below)
+//   paimon "VARCHAR(n)"                              -> ext_type VARCHAR + length
 //   paimon "BYTES"/"BLOB"                           -> ext_type BINARY
 //   paimon ARRAY {"type":"ARRAY","element":<type>}  -> ext_type ARRAY + children:[<element column>]
 //   paimon MAP {"type":"MAP","key":<t>,"value":<t>} -> ext_type MAP + children:[<key column>, <value column>]
@@ -519,10 +539,12 @@ namespace {
 // Map a paimon primitive base-type string (NOT NULL already stripped) to the
 // contract ext_type NAME string. Parses DECIMAL(p,s) / TIMESTAMP(p) for accuracy.
 // Returns nullptr for unrecognized types (caller emits UNKNOWN).
-const char* paimon_prim_to_ext(const std::string& s, int32_t& precision, int32_t& scale)
+const char* paimon_prim_to_ext(const std::string& s, int32_t& precision, int32_t& scale,
+                               int32_t& length)
 {
   precision = -1;
   scale = -1;
+  length = -1;
   if (s == "BOOLEAN") return "BOOL";
   if (s == "TINYINT") return "TINYINT";
   if (s == "SMALLINT") return "SMALLINT";
@@ -531,6 +553,58 @@ const char* paimon_prim_to_ext(const std::string& s, int32_t& precision, int32_t
   if (s == "FLOAT") return "FLOAT";
   if (s == "DOUBLE") return "DOUBLE";
   if (s == "STRING") return "STRING";
+  // CHAR(n): OB MySQL CHAR caps at 256 characters (OB_MAX_CHAR_LENGTH), so degrade
+  // stepwise to keep as much fidelity as OB can represent: n<=256 -> CHAR(n),
+  // n<=65535 -> VARCHAR(n) (loses the CHAR label but keeps the length — same
+  // rationale as the VARCHAR branch below), otherwise unbounded STRING.
+  // Padding note: paimon itself does NOT pad CHAR values — whether a file holds
+  // 'A' or 'A<spaces>' depends on the writing engine (Flink's CAST pads, the
+  // Java SDK does not). The host applies OB CHAR read semantics. Direct CHAR
+  // comparisons must therefore stay in OB, even with a binary NO PAD collation:
+  // comparing the raw file bytes could discard rows before host normalization.
+  if (s == "CHAR") {
+    length = 1;  // Paimon's default for CHAR without an explicit length.
+    return "CHAR";
+  }
+  if (s.rfind("CHAR(", 0) == 0 && s.back() == ')') {
+    const std::string digits = s.substr(5, s.size() - 6);
+    if (digits.empty() || digits.find_first_not_of("0123456789") != std::string::npos) {
+      return nullptr;
+    }
+    try {
+      const long parsed = std::stol(digits);
+      if (parsed < 1 || parsed > std::numeric_limits<int32_t>::max()) return nullptr;
+      if (parsed <= 256) {
+        length = static_cast<int32_t>(parsed);
+        return "CHAR";
+      }
+      if (parsed <= 65535) {
+        length = static_cast<int32_t>(parsed);
+        return "VARCHAR";
+      }
+      return "STRING";
+    } catch (...) { return nullptr; }
+  }
+  // Paimon STRING is unbounded, whereas VARCHAR(n) carries a character limit.
+  // Preserve that limit for OB's VARCHAR mapping. OB cannot represent lengths
+  // above 65535 as VARCHAR, so retain those as unbounded STRING instead.
+  if (s == "VARCHAR") {
+    length = 1;  // Paimon's default for VARCHAR without an explicit length.
+    return "VARCHAR";
+  }
+  if (s.rfind("VARCHAR(", 0) == 0 && s.back() == ')') {
+    const std::string digits = s.substr(8, s.size() - 9);
+    if (digits.empty() || digits.find_first_not_of("0123456789") != std::string::npos) {
+      return nullptr;
+    }
+    try {
+      const long parsed = std::stol(digits);
+      if (parsed < 1 || parsed > std::numeric_limits<int32_t>::max()) return nullptr;
+      if (parsed > 65535) return "STRING";
+      length = static_cast<int32_t>(parsed);
+      return "VARCHAR";
+    } catch (...) { return nullptr; }
+  }
   if (s == "BYTES" || s == "BLOB") return "BINARY";
   if (s == "DATE") return "DATE";
   if (s.rfind("DECIMAL(", 0) == 0) {
@@ -611,12 +685,13 @@ rapidjson::Value build_column_from_paimon(int32_t field_id, const std::string& n
   const char* ext = "UNKNOWN";
   int32_t precision = -1;
   int32_t scale = -1;
+  int32_t length = -1;
   bool nullable = true;
 
   if (ptype.IsString()) {
     std::string s(ptype.GetString(), ptype.GetStringLength());
     nullable = strip_not_null(s);
-    const char* m = paimon_prim_to_ext(s, precision, scale);
+    const char* m = paimon_prim_to_ext(s, precision, scale, length);
     if (m != nullptr) { ext = m; }
     else { ext = "UNKNOWN"; }
   } else if (ptype.IsObject()) {
@@ -664,7 +739,7 @@ rapidjson::Value build_column_from_paimon(int32_t field_id, const std::string& n
   c.AddMember(rapidjson::StringRef(OB_EXT_K_EXT_TYPE), rapidjson::StringRef(ext), al);
   c.AddMember(rapidjson::StringRef(OB_EXT_K_PRECISION), precision, al);
   c.AddMember(rapidjson::StringRef(OB_EXT_K_SCALE), scale, al);
-  c.AddMember(rapidjson::StringRef(OB_EXT_K_LENGTH), -1, al);
+  c.AddMember(rapidjson::StringRef(OB_EXT_K_LENGTH), length, al);
   c.AddMember(rapidjson::StringRef(OB_EXT_K_NULLABLE), nullable, al);
   return c;
 }
@@ -751,12 +826,11 @@ std::shared_ptr<paimon::MemoryPool> make_pool_or_default(const ObExtTableHostApi
 
 // ---- partition_filter flattening (predicate-tree -> SetPartitionFilter maps) ----
 // paimon's SetPartitionFilter takes vector<map<string,string>>: vector=OR,
-// map=AND of col_name->value (equality only). OB emits a predicate-tree of
-// eq/IN/AND/OR for partition_filter (range/IS-NULL/NE stay in the residual
-// predicate). This flattens that tree into the OR-of-AND-of-equality form.
-// Returns false on any non-equality node (protocol surprise) so the caller
-// skips SetPartitionFilter entirely (partition pruning just doesn't happen;
-// the residual predicate + OB's own filtering still produce correct results).
+// map=AND of col_name->value (equality only). This flattens supported
+// partition_filter trees into the OR-of-AND-of-equality form. Typed ranges
+// take the SetPredicate path below instead.
+// A non-equality node cannot use SetPartitionFilter. The caller may try the
+// normalized range-set path; otherwise OB retains the residual filter.
 
 static bool node_kind(const rapidjson::Value& node, const char*& kind)
 {
@@ -854,7 +928,8 @@ static bool flatten_partition_filter(const rapidjson::Value& node,
     return true;
   }
   if (k == "cmp") {
-    // eq only (OB guarantees no range in partition_filter); op under "op" key.
+    // SetPartitionFilter supports equality only; range candidates use
+    // parse_exact_partition_range_set below.
     auto opit = node.FindMember(OB_EXT_K_OP);
     if (opit == node.MemberEnd() || !opit->value.IsString()
         || std::string(opit->value.GetString()) != "eq") {
@@ -920,6 +995,16 @@ class PredicateJsonParser {
 
   bool Parse(const rapidjson::Value& node, std::shared_ptr<paimon::Predicate>& out)
   {
+    return ParseNode(node, false, out);
+  }
+
+ private:
+  // When a leaf cannot be converted, treat it as TRUE in the pushed filter.
+  // Negation reverses AND/OR, so only conjuncts of the effective expression
+  // may be omitted. This keeps every OB-matching row in the scan.
+  bool ParseNode(const rapidjson::Value& node, const bool negate,
+                 std::shared_ptr<paimon::Predicate>& out)
+  {
     out.reset();
     const char* kind = nullptr;
     if (!node_kind(node, kind) || kind == nullptr) {
@@ -927,20 +1012,32 @@ class PredicateJsonParser {
     }
     const std::string k(kind);
     if (k == "and" || k == "or") {
-      return ParseCompound(node, k == "and", out);
+      return ParseCompound(node, k == "and", negate, out);
     } else if (k == "not") {
-      return ParseNot(node, out);
-    } else if (k == "cmp") {
-      return ParseComparison(node, out);
-    } else if (k == "in" || k == "not_in") {
-      return ParseIn(node, k == "not_in", out);
-    } else if (k == "is_null" || k == "is_not_null") {
-      return ParseNullCheck(node, k == "is_not_null", out);
+      const rapidjson::Value* children = node_children(node);
+      return children != nullptr && children->Size() == 1
+             && ParseNode((*children)[0], !negate, out);
     }
-    return false;
+    bool converted = false;
+    if (k == "cmp") {
+      converted = ParseComparison(node, out);
+    } else if (k == "in" || k == "not_in") {
+      converted = ParseIn(node, k == "not_in", out);
+    } else if (k == "is_null" || k == "is_not_null") {
+      converted = ParseNullCheck(node, k == "is_not_null", out);
+    }
+    if (converted && negate) {
+      auto result = paimon::PredicateBuilder::Not(out);
+      if (!result.ok()) {
+        OBEXT_LOG_INFO(host_, "predicate pushdown: NOT conversion skipped: %s",
+                       result.status().ToString().c_str());
+        converted = false;
+      } else {
+        out = std::move(result).value();
+      }
+    }
+    return converted;
   }
-
- private:
   bool ResolveColumn(const rapidjson::Value& node,
                      int32_t& field_index,
                      std::string& field_name,
@@ -1011,20 +1108,73 @@ class PredicateJsonParser {
     return true;
   }
 
+  bool IsVariableLengthString(const std::string& field_name)
+  {
+    // FieldType::STRING erases CHAR/VARCHAR/STRING distinctions. Resolve the
+    // logical type from the pinned schema once per parser, never from the
+    // comparison's result type (which may already have been coerced to VARCHAR).
+    // Unknown/missing logical types fail closed for string comparisons.
+    if (!string_types_loaded_) {
+      string_types_loaded_ = true;
+      auto json = schema_->GetJsonSchema();
+      if (json.ok()) {
+        rapidjson::Document doc;
+        doc.Parse(json.value().c_str(), json.value().size());
+        if (!doc.HasParseError() && doc.IsObject()
+            && doc.HasMember("fields") && doc["fields"].IsArray()) {
+          for (const auto& field : doc["fields"].GetArray()) {
+            if (field.IsObject() && field.HasMember("name") && field["name"].IsString()
+                && field.HasMember("type") && field["type"].IsString()) {
+              std::string type(field["type"].GetString(), field["type"].GetStringLength());
+              strip_not_null(type);
+              if (type == "STRING" || type == "VARCHAR"
+                  || (type.rfind("VARCHAR(", 0) == 0 && type.back() == ')')) {
+                variable_length_string_fields_.emplace_back(
+                    field["name"].GetString(), field["name"].GetStringLength());
+              }
+            }
+          }
+        }
+      }
+    }
+    return std::find(variable_length_string_fields_.begin(),
+                     variable_length_string_fields_.end(), field_name)
+           != variable_length_string_fields_.end();
+  }
+
+  bool StringComparisonIsCompatible(const rapidjson::Value& col_node,
+                                    const std::string& field_name,
+                                    const paimon::FieldType field_type)
+  {
+    if (field_type != paimon::FieldType::STRING) {
+      return true;
+    }
+    std::string collation;
+    const bool compatible = IsVariableLengthString(field_name)
+                            && node_str_field(col_node, OB_EXT_K_COLLATION, collation)
+                            && collation == "utf8mb4_0900_bin";
+    if (!compatible) {
+      OBEXT_LOG_INFO(host_, "predicate pushdown: string type or collation is incompatible");
+    }
+    return compatible;
+  }
+
   bool ParseCompound(const rapidjson::Value& node,
                      const bool is_and,
+                     const bool negate,
                      std::shared_ptr<paimon::Predicate>& out)
   {
     const rapidjson::Value* children = node_children(node);
     if (children == nullptr || children->Empty()) {
       return false;
     }
+    const bool effective_and = (is_and != negate);
     std::vector<std::shared_ptr<paimon::Predicate>> predicates;
     predicates.reserve(children->Size());
     for (rapidjson::SizeType i = 0; i < children->Size(); ++i) {
       std::shared_ptr<paimon::Predicate> child;
-      if (!Parse((*children)[i], child) || child == nullptr) {
-        if (!is_and || require_full_conversion_) {
+      if (!ParseNode((*children)[i], negate, child) || child == nullptr) {
+        if (!effective_and || require_full_conversion_) {
           return false;
         }
       } else {
@@ -1037,29 +1187,10 @@ class PredicateJsonParser {
       out = std::move(predicates[0]);
       return true;
     }
-    auto result = is_and ? paimon::PredicateBuilder::And(predicates)
-                         : paimon::PredicateBuilder::Or(predicates);
+    auto result = effective_and ? paimon::PredicateBuilder::And(predicates)
+                                : paimon::PredicateBuilder::Or(predicates);
     if (!result.ok()) {
       OBEXT_LOG_INFO(host_, "predicate pushdown: compound conversion skipped: %s",
-                     result.status().ToString().c_str());
-      return false;
-    }
-    out = std::move(result).value();
-    return true;
-  }
-
-  bool ParseNot(const rapidjson::Value& node,
-                std::shared_ptr<paimon::Predicate>& out)
-  {
-    const rapidjson::Value* children = node_children(node);
-    std::shared_ptr<paimon::Predicate> child;
-    if (children == nullptr || children->Size() != 1
-        || !Parse((*children)[0], child) || child == nullptr) {
-      return false;
-    }
-    auto result = paimon::PredicateBuilder::Not(child);
-    if (!result.ok()) {
-      OBEXT_LOG_INFO(host_, "predicate pushdown: NOT conversion skipped: %s",
                      result.status().ToString().c_str());
       return false;
     }
@@ -1077,7 +1208,8 @@ class PredicateJsonParser {
     paimon::FieldType field_type = paimon::FieldType::UNKNOWN;
     if (children == nullptr || children->Size() != 2
         || !node_str_field(node, OB_EXT_K_OP, op)
-        || !ResolveColumn((*children)[0], field_index, field_name, field_type)) {
+        || !ResolveColumn((*children)[0], field_index, field_name, field_type)
+        || !StringComparisonIsCompatible((*children)[0], field_name, field_type)) {
       return false;
     }
     paimon::Literal literal(field_type);
@@ -1109,7 +1241,8 @@ class PredicateJsonParser {
     int32_t field_index = -1;
     paimon::FieldType field_type = paimon::FieldType::UNKNOWN;
     if (children == nullptr || children->Size() < 2
-        || !ResolveColumn((*children)[0], field_index, field_name, field_type)) {
+        || !ResolveColumn((*children)[0], field_index, field_name, field_type)
+        || !StringComparisonIsCompatible((*children)[0], field_name, field_type)) {
       return false;
     }
     std::vector<paimon::Literal> literals;
@@ -1153,6 +1286,8 @@ class PredicateJsonParser {
   std::vector<std::string> field_names_;
   const ObExtTableHostApi* host_;
   bool require_full_conversion_;
+  bool string_types_loaded_ = false;
+  std::vector<std::string> variable_length_string_fields_;
 };
 
 static bool parse_predicate_json(
@@ -1175,6 +1310,169 @@ static bool parse_predicate_json(
   }
   PredicateJsonParser parser(schema, read_field_ids, host, require_full_conversion);
   return parser.Parse(doc, out);
+}
+
+static bool parse_exact_partition_filter(
+    const char* partition_filter_json, const std::shared_ptr<paimon::Schema>& schema,
+    std::vector<std::map<std::string, std::string>>& partition_filters,
+    const ObExtTableHostApi* host)
+{
+  if (schema == nullptr || is_empty_json(partition_filter_json)) {
+    return false;
+  }
+  std::shared_ptr<paimon::Predicate> checked_predicate;
+  const std::vector<int32_t> all_fields;
+  partition_filters.clear();
+  if (!parse_predicate_json(partition_filter_json, schema, all_fields,
+                            checked_predicate, host, true /* exact conversion */) ||
+      checked_predicate == nullptr ||
+      !parse_partition_filter(partition_filter_json, partition_filters, host) ||
+      partition_filters.empty()) {
+    return false;
+  }
+  return true;
+}
+
+// OB's ObPreRangeGraph has already converted SQL comparisons into typed,
+// inclusive/exclusive partition ranges. The plugin checks that every column
+// and endpoint matches its pinned Paimon schema, then installs the entire set
+// via SetPredicate. A partial conversion can prune files but cannot prove that
+// OB may remove the original row predicate.
+static const char* exact_range_type_name(const paimon::FieldType type)
+{
+  switch (type) {
+    case paimon::FieldType::TINYINT: return "TINYINT";
+    case paimon::FieldType::SMALLINT: return "SMALLINT";
+    case paimon::FieldType::INT: return "INT";
+    case paimon::FieldType::BIGINT: return "BIGINT";
+    case paimon::FieldType::DATE: return "DATE";
+    default: return nullptr;
+  }
+}
+
+static bool parse_exact_partition_range_set(
+    const char* json, const std::shared_ptr<paimon::Schema>& schema,
+    const std::vector<std::string>& partition_keys,
+    std::shared_ptr<paimon::Predicate>& out)
+{
+  out.reset();
+  if (schema == nullptr || partition_keys.empty() || is_empty_json(json)) { return false; }
+  rapidjson::Document doc;
+  doc.Parse(json);
+  std::string root_kind;
+  if (doc.HasParseError() || !node_str_field(doc, OB_EXT_K_KIND, root_kind)
+      || root_kind != OB_EXT_KIND_RANGE_SET) {
+    return false;
+  }
+  for (auto member = doc.MemberBegin(); member != doc.MemberEnd(); ++member) {
+    const std::string key = member->name.GetString();
+    if (key != OB_EXT_K_KIND && key != OB_EXT_K_COLUMNS) { return false; }
+  }
+  auto columns_it = doc.FindMember(OB_EXT_K_COLUMNS);
+  if (columns_it == doc.MemberEnd() || !columns_it->value.IsArray()
+      || columns_it->value.Empty()
+      || columns_it->value.Size() > partition_keys.size()) {
+    return false;
+  }
+  const auto field_names = schema->FieldNames();
+  std::map<std::string, int32_t> partition_indices;
+  for (size_t i = 0; i < partition_keys.size(); ++i) {
+    partition_indices[partition_keys[i]] = static_cast<int32_t>(i);
+  }
+  std::vector<std::shared_ptr<paimon::Predicate>> column_predicates;
+  std::vector<std::string> seen_columns;
+  for (const auto& column : columns_it->value.GetArray()) {
+    std::string name, declared_type;
+    if (!node_str_field(column, OB_EXT_K_NAME, name)
+        || !node_str_field(column, OB_EXT_K_EXT_TYPE, declared_type)
+        || partition_indices.find(name) == partition_indices.end()
+        || std::find(seen_columns.begin(), seen_columns.end(), name) != seen_columns.end()) {
+      return false;
+    }
+    seen_columns.push_back(name);
+    for (auto member = column.MemberBegin(); member != column.MemberEnd(); ++member) {
+      const std::string key = member->name.GetString();
+      if (key != OB_EXT_K_NAME && key != OB_EXT_K_EXT_TYPE && key != OB_EXT_K_RANGES) {
+        return false;
+      }
+    }
+    const auto field_it = std::find(field_names.begin(), field_names.end(), name);
+    if (field_it == field_names.end()) { return false; }
+    auto schema_type = schema->GetFieldType(name);
+    if (!schema_type.ok() || exact_range_type_name(schema_type.value()) == nullptr
+        || declared_type != exact_range_type_name(schema_type.value())) {
+      return false;
+    }
+    const auto field_type = schema_type.value();
+    const int32_t field_index = static_cast<int32_t>(std::distance(field_names.begin(), field_it));
+    auto ranges_it = column.FindMember(OB_EXT_K_RANGES);
+    if (ranges_it == column.MemberEnd() || !ranges_it->value.IsArray()
+        || ranges_it->value.Empty() || ranges_it->value.Size() > 256) {
+      return false;
+    }
+    std::vector<std::shared_ptr<paimon::Predicate>> range_predicates;
+    for (const auto& range : ranges_it->value.GetArray()) {
+      if (!range.IsObject()) { return false; }
+      for (auto member = range.MemberBegin(); member != range.MemberEnd(); ++member) {
+        const std::string key = member->name.GetString();
+        if (key != OB_EXT_K_LOWER && key != OB_EXT_K_LOWER_INCLUSIVE
+            && key != OB_EXT_K_UPPER && key != OB_EXT_K_UPPER_INCLUSIVE) {
+          return false;
+        }
+      }
+      std::vector<std::shared_ptr<paimon::Predicate>> bounds;
+      const auto lower = range.FindMember(OB_EXT_K_LOWER);
+      const auto upper = range.FindMember(OB_EXT_K_UPPER);
+      if ((lower == range.MemberEnd()) !=
+              (range.FindMember(OB_EXT_K_LOWER_INCLUSIVE) == range.MemberEnd())
+          || (upper == range.MemberEnd()) !=
+              (range.FindMember(OB_EXT_K_UPPER_INCLUSIVE) == range.MemberEnd())) {
+        return false;
+      }
+      if (lower != range.MemberEnd()) {
+        const auto inc = range.FindMember(OB_EXT_K_LOWER_INCLUSIVE);
+        if (!lower->value.IsString() || inc == range.MemberEnd() || !inc->value.IsBool()) {
+          return false;
+        }
+        auto literal = paimon::LiteralConverter::ConvertLiteralsFromString(
+            field_type, lower->value.GetString());
+        if (!literal.ok()) { return false; }
+        bounds.push_back(inc->value.GetBool()
+            ? paimon::PredicateBuilder::GreaterOrEqual(field_index, name, field_type, literal.value())
+            : paimon::PredicateBuilder::GreaterThan(field_index, name, field_type, literal.value()));
+      }
+      if (upper != range.MemberEnd()) {
+        const auto inc = range.FindMember(OB_EXT_K_UPPER_INCLUSIVE);
+        if (!upper->value.IsString() || inc == range.MemberEnd() || !inc->value.IsBool()) {
+          return false;
+        }
+        auto literal = paimon::LiteralConverter::ConvertLiteralsFromString(
+            field_type, upper->value.GetString());
+        if (!literal.ok()) { return false; }
+        bounds.push_back(inc->value.GetBool()
+            ? paimon::PredicateBuilder::LessOrEqual(field_index, name, field_type, literal.value())
+            : paimon::PredicateBuilder::LessThan(field_index, name, field_type, literal.value()));
+      }
+      if (bounds.empty() || std::find(bounds.begin(), bounds.end(), nullptr) != bounds.end()) {
+        return false;
+      }
+      auto interval = paimon::PredicateBuilder::And(bounds);
+      if (!interval.ok() || interval.value() == nullptr) { return false; }
+      range_predicates.push_back(std::move(interval).value());
+    }
+    auto column_predicate = paimon::PredicateBuilder::Or(range_predicates);
+    if (!column_predicate.ok() || column_predicate.value() == nullptr) { return false; }
+    column_predicates.push_back(std::move(column_predicate).value());
+  }
+  auto combined = paimon::PredicateBuilder::And(column_predicates);
+  if (!combined.ok() || combined.value() == nullptr) { return false; }
+  out = std::move(combined).value();
+  auto picked = paimon::PredicateUtils::CreatePickedFieldFilter(out, partition_indices);
+  if (!picked.ok() || picked.value() == nullptr) {
+    out.reset();
+    return false;
+  }
+  return true;
 }
 
 struct PlanPinState {
@@ -1278,14 +1576,14 @@ int pin_plan_to_latest_snapshot(const std::shared_ptr<paimon::FileSystem>& fs,
 }
 
 int apply_plan_scan_predicate(paimon::ScanContextBuilder& builder, const char* predicate_json,
-                              const char* partition_filter_json,
                               const std::shared_ptr<paimon::FileSystem>& fs, const char* table_uri,
                               const std::shared_ptr<paimon::TableSchema>& pinned_schema,
-                              const ObExtTableHostApi* host,
-                              bool& partition_filter_applied)
+                              const std::shared_ptr<paimon::Predicate>& exact_partition_predicate,
+                              const ObExtTableHostApi* host, bool& exact_partition_applied)
 {
   int ret = OB_EXT_SUCCESS;
-  partition_filter_applied = false;
+  exact_partition_applied = false;
+  std::shared_ptr<paimon::Predicate> predicate;
   if (!is_empty_json(predicate_json)) {
     std::shared_ptr<paimon::Schema> pred_schema = pinned_schema;
     if (pred_schema == nullptr) {
@@ -1297,27 +1595,33 @@ int apply_plan_scan_predicate(paimon::ScanContextBuilder& builder, const char* p
       }
     }
     if (OB_EXT_SUCC(ret)) {
-      std::shared_ptr<paimon::Predicate> predicate;
       const std::vector<int32_t> all_fields;
       if (pred_schema == nullptr) {
         OBEXT_LOG_INFO(host, "plan_create: no latest schema; skip scan pushdown");
-      } else if (parse_predicate_json(
+      } else if (!parse_predicate_json(
                      predicate_json, pred_schema, all_fields, predicate, host,
-                     false /*require_full_conversion: OB keeps the full scan residual*/) &&
-                 predicate != nullptr) {
-        builder.SetPredicate(predicate);
-        if (!is_empty_json(partition_filter_json)) {
-          std::shared_ptr<paimon::Predicate> partition_predicate;
-          partition_filter_applied = parse_predicate_json(
-              partition_filter_json, pred_schema, all_fields, partition_predicate, host,
-              true /*require_full_conversion: proof may elide the partition residual*/)
-              && partition_predicate != nullptr;
-        }
-      } else {
+                     false /*require_full_conversion: OB keeps the full scan residual*/)
+                 || predicate == nullptr) {
         OBEXT_LOG_INFO(host, "plan_create: predicate is not convertible; skip scan pushdown");
+        predicate.reset();
       }
     }
   }
+  if (OB_EXT_SUCC(ret) && exact_partition_predicate != nullptr) {
+    if (predicate == nullptr) {
+      predicate = exact_partition_predicate;
+    } else {
+      auto combined = paimon::PredicateBuilder::And({predicate, exact_partition_predicate});
+      if (!combined.ok()) {
+        ret = OBEXT_FAIL_STATUS(combined.status(), host,
+                                "plan_create: combine exact partition predicate");
+      } else {
+        predicate = std::move(combined).value();
+      }
+    }
+    if (OB_EXT_SUCC(ret)) { exact_partition_applied = true; }
+  }
+  if (OB_EXT_SUCC(ret) && predicate != nullptr) { builder.SetPredicate(predicate); }
   return ret;
 }
 
@@ -1633,8 +1937,10 @@ static int obext_plan_create(const char* table_uri, const char* options_json,
       std::shared_ptr<paimon::FileSystem> fs;
       std::shared_ptr<paimon::Plan> plan;
       bool partition_filter_applied = false;
+      std::shared_ptr<paimon::Predicate> exact_partition_range_predicate;
+      bool force_sdk = false;
 
-      if (OB_EXT_SUCCESS != (ret = parse_options_json(options_json, options, host))) {
+      if (OB_EXT_SUCCESS != (ret = parse_options_json(options_json, options, host, &force_sdk))) {
         OBEXT_LOG_WARN(host, "plan_create: parse options_json failed, ret=%d", ret);
       }
       if (OB_EXT_SUCC(ret)) {
@@ -1653,16 +1959,25 @@ static int obext_plan_create(const char* table_uri, const char* options_json,
           builder.SetLimit(
               static_cast<int32_t>(std::min<int64_t>(limit, std::numeric_limits<int32_t>::max())));
         }
-        // Partition pruning: flatten partition_filter_json into OR-of-AND equality maps;
-        // non-equality content skips SetPartitionFilter (OB residual filter still correct).
+        // Equality maps use SetPartitionFilter. OB-normalized ranges use the
+        // SDK's SetPredicate path, which tests partition values in manifest
+        // entries. Install the complete range set before reporting proof.
         std::vector<std::map<std::string, std::string>> partition_filters;
-        if (parse_partition_filter(partition_filter_json, partition_filters, host) &&
-            !partition_filters.empty()) {
+        if (parse_exact_partition_filter(partition_filter_json, pin.schema,
+                                         partition_filters, host)) {
           builder.SetPartitionFilter(partition_filters);
+          partition_filter_applied = true;
+        } else if (pin.schema != nullptr) {
+          parse_exact_partition_range_set(
+              partition_filter_json, pin.schema, pin.schema->PartitionKeys(),
+              exact_partition_range_predicate);
         }
-        ret = apply_plan_scan_predicate(builder, predicate_json, partition_filter_json,
-                                        fs, table_uri, pin.schema, host,
-                                        partition_filter_applied);
+        bool exact_partition_range_applied = false;
+        ret = apply_plan_scan_predicate(builder, predicate_json,
+                                        fs, table_uri, pin.schema,
+                                        exact_partition_range_predicate, host,
+                                        exact_partition_range_applied);
+        partition_filter_applied |= exact_partition_range_applied;
         if (OB_EXT_SUCC(ret)) {
           ret = create_scan_plan(builder, host, plan);
         }
@@ -1670,7 +1985,7 @@ static int obext_plan_create(const char* table_uri, const char* options_json,
       if (OB_EXT_SUCC(ret)) {
         std::string tasks_json;
         ret = ob_ext_paimon::ScanTaskProducer::Produce(
-            plan, pool, pin.schema, options, partition_filter_applied, host, tasks_json);
+            plan, pool, pin.schema, options, partition_filter_applied, host, tasks_json, force_sdk);
         if (OB_EXT_SUCC(ret)) {
           ret = copy_string_to_host(host, tasks_json, out_tasks_json, out_len);
         }

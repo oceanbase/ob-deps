@@ -15,17 +15,22 @@
 #include "ob_ext_scan_task_producer.h"
 
 #include <algorithm>
+#include <set>
 #include <cstdint>
 #include <optional>
 #include <utility>
 
+#include "arrow/type.h"
 #include "rapidjson/document.h"
 #include "rapidjson/stringbuffer.h"
 #include "rapidjson/writer.h"
 
 #include "ob_ext_plugin_host.h"
+#include "paimon/common/utils/data_converter_utils.h"
 #include "paimon/common/utils/string_utils.h"
 #include "paimon/core/schema/table_schema.h"
+#include "paimon/core/table/source/data_split_impl.h"
+#include "paimon/core/table/source/fallback_data_split.h"
 #include "paimon/defs.h"
 #include "paimon/global_index/indexed_split.h"
 #include "paimon/ob_external_table_plugin.h"
@@ -46,6 +51,7 @@ struct ObFileScanEntry
   // multiple files, so this preserves cardinality when OB lowers the split into
   // file-level optimizer tasks. -1 means not populated or validated.
   int64_t row_count_ = -1;
+  int64_t cache_version = 0;
 };
 
 struct PartitionValue
@@ -107,132 +113,6 @@ bool DetectObFileFormat(const std::string &file_path, std::string &file_format)
   return false;
 }
 
-bool HexDigit(char value, int32_t &result)
-{
-  if (value >= '0' && value <= '9') {
-    result = value - '0';
-  } else if (value >= 'a' && value <= 'f') {
-    result = value - 'a' + 10;
-  } else if (value >= 'A' && value <= 'F') {
-    result = value - 'A' + 10;
-  } else {
-    return false;
-  }
-  return true;
-}
-
-bool PercentDecode(const std::string &input, std::string &output)
-{
-  output.clear();
-  output.reserve(input.size());
-  for (size_t i = 0; i < input.size(); ++i) {
-    if (input[i] != '%') {
-      output.push_back(input[i]);
-    } else {
-      int32_t high = 0;
-      int32_t low = 0;
-      if (i + 2 >= input.size() || !HexDigit(input[i + 1], high) || !HexDigit(input[i + 2], low)) {
-        return false;
-      }
-      output.push_back(static_cast<char>((high << 4) | low));
-      i += 2;
-    }
-  }
-  return true;
-}
-
-int ParsePartitionValuesFromPath(
-    const paimon::TableSchema &schema,
-    const std::string &file_path,
-    std::vector<PartitionValue> &values)
-{
-  int ret = OB_EXT_SUCCESS;
-  values.clear();
-  const auto &partition_keys = schema.PartitionKeys();
-  if (partition_keys.empty()) {
-    return ret;
-  }
-
-  const auto &schema_options = schema.Options();
-  const auto default_name_iter = schema_options.find(paimon::Options::PARTITION_DEFAULT_NAME);
-  const std::string default_partition_name = default_name_iter == schema_options.end()
-      ? "__DEFAULT_PARTITION__"
-      : default_name_iter->second;
-  const size_t file_name_separator = file_path.rfind('/');
-  if (file_name_separator == std::string::npos) {
-    ret = OB_EXT_INVALID_DATA;
-  }
-
-  std::map<std::string, std::string> path_values;
-  for (size_t start = 0; ret == OB_EXT_SUCCESS && start < file_name_separator;) {
-    const size_t end = file_path.find('/', start);
-    const size_t segment_end =
-        end == std::string::npos || end > file_name_separator ? file_name_separator : end;
-    if (segment_end > start) {
-      const std::string segment = file_path.substr(start, segment_end - start);
-      const size_t equal = segment.find('=');
-      if (equal != std::string::npos) {
-        std::string key;
-        if (!PercentDecode(segment.substr(0, equal), key)) {
-          ret = OB_EXT_INVALID_DATA;
-        } else if (
-            std::find(partition_keys.begin(), partition_keys.end(), key) != partition_keys.end()) {
-          std::string value;
-          if (equal == 0 || equal + 1 == segment.size()
-              || !PercentDecode(segment.substr(equal + 1), value) || value.empty()
-              || !path_values.emplace(key, std::move(value)).second) {
-            ret = OB_EXT_INVALID_DATA;
-          }
-        }
-      }
-    }
-    if (segment_end == file_name_separator) {
-      break;
-    }
-    start = segment_end + 1;
-  }
-
-  values.reserve(partition_keys.size());
-  for (auto key_iter = partition_keys.begin();
-       ret == OB_EXT_SUCCESS && key_iter != partition_keys.end();
-       ++key_iter) {
-    const auto &key = *key_iter;
-    const auto path_value = path_values.find(key);
-    auto field = schema.GetField(key);
-    if (path_value == path_values.end() || !field.ok()) {
-      ret = OB_EXT_INVALID_DATA;
-    } else {
-      PartitionValue partition_value;
-      partition_value.field_id = field.value().Id();
-      if (path_value->second != default_partition_name) {
-        partition_value.value = path_value->second;
-      }
-      values.emplace_back(std::move(partition_value));
-    }
-  }
-  if (ret != OB_EXT_SUCCESS) {
-    values.clear();
-  }
-  return ret;
-}
-
-bool PartitionValuesEqual(
-    const std::vector<PartitionValue> &left,
-    const std::vector<PartitionValue> &right)
-{
-  if (left.size() != right.size()) {
-    return false;
-  }
-  for (size_t i = 0; i < left.size(); ++i) {
-    if (left[i].field_id != right[i].field_id
-        || left[i].value.has_value() != right[i].value.has_value()
-        || (left[i].value.has_value() && left[i].value.value() != right[i].value.value())) {
-      return false;
-    }
-  }
-  return true;
-}
-
 int BuildTaskPartitionValues(
     const std::shared_ptr<paimon::Split> &split,
     const paimon::TableSchema &schema,
@@ -240,23 +120,66 @@ int BuildTaskPartitionValues(
 {
   int ret = OB_EXT_SUCCESS;
   values.clear();
-  if (!schema.PartitionKeys().empty()) {
+  const auto &keys = schema.PartitionKeys();
+  if (!keys.empty()) {
     std::shared_ptr<paimon::DataSplit> data_split =
         std::dynamic_pointer_cast<paimon::DataSplit>(split);
     const auto indexed_split = std::dynamic_pointer_cast<paimon::IndexedSplit>(split);
     if (data_split == nullptr && indexed_split != nullptr) {
       data_split = indexed_split->GetDataSplit();
     }
-    if (data_split == nullptr || data_split->GetFileList().empty()) {
+    auto fallback = std::dynamic_pointer_cast<paimon::FallbackDataSplit>(data_split);
+    while (fallback != nullptr) {
+      data_split = fallback->GetSplit();
+      fallback = std::dynamic_pointer_cast<paimon::FallbackDataSplit>(data_split);
+    }
+    const auto concrete = std::dynamic_pointer_cast<paimon::DataSplitImpl>(data_split);
+    if (concrete == nullptr || concrete->GetFileList().empty()
+        || concrete->Partition().GetFieldCount() != static_cast<int32_t>(keys.size())) {
       ret = OB_EXT_INVALID_DATA;
     } else {
-      const auto file_list = data_split->GetFileList();
-      ret = ParsePartitionValuesFromPath(schema, file_list.front().file_path, values);
-      for (size_t i = 1; ret == OB_EXT_SUCCESS && i < file_list.size(); ++i) {
-        std::vector<PartitionValue> file_values;
-        ret = ParsePartitionValuesFromPath(schema, file_list[i].file_path, file_values);
-        if (ret == OB_EXT_SUCCESS && !PartitionValuesEqual(values, file_values)) {
+      // The split's partition row is authoritative. Directory names can be
+      // ambiguous or absent entirely for external files.
+      const auto &partition = concrete->Partition();
+      values.reserve(keys.size());
+      for (size_t i = 0; ret == OB_EXT_SUCCESS && i < keys.size(); ++i) {
+        const auto field = schema.GetField(keys[i]);
+        if (!field.ok()) {
           ret = OB_EXT_INVALID_DATA;
+        } else {
+          const auto type = field.value().Type()->id();
+          // This per-field converter does not replace NULL or whitespace with
+          // the default directory name. Dates use SQL text in both naming modes.
+          auto converter = paimon::DataConverterUtils::CreateBinaryRowFieldToStringConverter(
+              type, /*legacy_partition_name_enabled=*/false);
+          if (!converter.ok()) {
+            ret = OB_EXT_NOT_SUPPORTED;
+          } else {
+            PartitionValue value;
+            value.field_id = field.value().Id();
+            if (!partition.IsNullAt(static_cast<int32_t>(i))) {
+              auto converted = converter.value()(partition, static_cast<int32_t>(i));
+              if (!converted.ok()) {
+                ret = OB_EXT_INVALID_DATA;
+              } else {
+                // OB maps BOOL to TINYINT; its string-to-integer cast does
+                // not accept Paimon's "true" and "false" spellings.
+                auto text = type == arrow::Type::BOOL
+                    ? (partition.GetBoolean(static_cast<int32_t>(i)) ? std::string("1") : std::string("0"))
+                    : std::move(converted).value();
+                // Preserve the existing supported DATE range, 0001..9999.
+                if (type == arrow::Type::DATE32
+                    && (text.size() != 10 || text.substr(0, 4) == "0000")) {
+                  ret = OB_EXT_INVALID_DATA;
+                } else {
+                  value.value = std::move(text);
+                }
+              }
+            }
+            if (ret == OB_EXT_SUCCESS) {
+              values.emplace_back(std::move(value));
+            }
+          }
         }
       }
     }
@@ -306,8 +229,15 @@ bool BuildObFileScanDescriptor(
     fallback_reason = "not_data_split";
     return false;
   }
-  // RawConvertible() is determiend internally by Paimon itself, it means the data split does not
-  // need to be read by merge reader.
+  // The public DataSplit API has no streaming flag. Only the pinned SDK's own
+  // DataSplitImpl qualifies; fallback-branch wrappers and unknown splits stay SDK.
+  const auto impl = std::dynamic_pointer_cast<paimon::DataSplitImpl>(data_split);
+  if (impl == nullptr || impl->IsStreaming()) {
+    fallback_reason = impl == nullptr ? "unknown_split_semantics" : "streaming_split";
+    return false;
+  }
+  // For a non-streaming split, trust the SDK merge decision for all merge engines.
+  // Native format, schema and delete-row compatibility still need validation below.
   if (!data_split->RawConvertible()) {
     fallback_reason = "not_raw_convertible";
     return false;
@@ -328,6 +258,10 @@ bool BuildObFileScanDescriptor(
       fallback_reason = "file_schema_mismatch";
       return false;
     }
+    if (!schema.PrimaryKeys().empty() && !file_meta.delete_row_count.has_value()) {
+      fallback_reason = "unknown_delete_count";
+      return false;
+    }
     // OB file scan does not support delete rows.
     if (file_meta.delete_row_count.has_value() && file_meta.delete_row_count.value() != 0) {
       fallback_reason = "delete_rows";
@@ -339,13 +273,30 @@ bool BuildObFileScanDescriptor(
       fallback_reason = "unknown_file_format";
       return false;
     }
+    if (!schema.PrimaryKeys().empty() && file_format != "parquet") {
+      fallback_reason = "pk_requires_parquet";
+      return false;
+    }
     if (descriptor.file_format.empty()) {
       descriptor.file_format = std::move(file_format);
     } else if (descriptor.file_format != file_format) {
       fallback_reason = "mixed_file_format";
       return false;
     }
-    descriptor.files.push_back({file_meta.file_path, file_meta.file_size, file_meta.row_count});
+    // Paimon data files are immutable. Their creation timestamp is persisted
+    // in the manifest and survives snapshots retaining the same file. Use it
+    // as an opaque cache token, without converting it to an OSS mtime or the
+    // current plan's snapshot id. Missing/non-positive timestamps retain OB's
+    // storage-stat path. File paths distinguish files created in the same ms.
+    const int64_t creation_time = file_meta.creation_time.GetMillisecond();
+    std::string file_path = file_meta.file_path;
+    if (file_path.compare(0, 6, "file:/") == 0 && file_path.compare(0, 7, "file://") != 0) {
+      // Paimon can emit file:/absolute/path, while OB recognizes file URLs
+      // only when they contain ://. Preserve the path and use an empty authority.
+      file_path.insert(5, "//");
+    }
+    descriptor.files.push_back({std::move(file_path), file_meta.file_size, file_meta.row_count,
+                                creation_time > 0 ? creation_time : 0});
   }
   return true;
 }
@@ -364,61 +315,67 @@ int AppendTaskPartitionValues(
   return ret;
 }
 
-bool AppendObFileScanDescriptors(
+void AppendObFileScanDescriptors(
     const std::vector<std::shared_ptr<paimon::Split>> &splits,
-    const std::shared_ptr<paimon::TableSchema> &schema,
+    const paimon::TableSchema &schema,
     const std::map<std::string, std::string> &option_overrides,
     rapidjson::Value &tasks,
     rapidjson::Document::AllocatorType &allocator,
-    const char *&fallback_reason)
+    bool force_sdk,
+    const ObExtTableHostApi *host)
 {
-  fallback_reason = nullptr;
-  if (schema == nullptr) {
-    fallback_reason = "missing_pinned_schema";
-    return false;
-  }
-  auto effective_options = schema->Options();
+  const char *table_reason = nullptr;
+  auto effective_options = schema.Options();
   for (const auto &[key, value] : option_overrides) {
     effective_options[key] = value;
   }
-  if (!schema->PrimaryKeys().empty()) {
-    fallback_reason = "primary_key_table";
-    return false;
+  if (force_sdk) {
+    table_reason = "force_sdk_reader";
+  } else if (!IsOptionDisabled(effective_options,
+                               paimon::Options::DATA_EVOLUTION_ENABLED)) {
+    table_reason = "data_evolution_table";
+  } else if (!IsOptionDisabled(effective_options,
+                               paimon::Options::DELETION_VECTORS_ENABLED)) {
+    table_reason = "deletion_vectors_enabled";
+  } else if (!schema.PrimaryKeys().empty()) {
+    // Native reads by case-insensitive name, skipping PK physical internal
+    // columns. Reject ambiguous names instead of silently selecting another
+    // physical field.
+    std::set<std::string> names;
+    for (const auto &field : schema.Fields()) {
+      const std::string name = paimon::StringUtils::ToLowerCase(field.Name());
+      if (!names.insert(name).second || name == "_sequence_number" ||
+          name == "_value_kind" || name.compare(0, 5, "_key_") == 0) {
+        table_reason = "ambiguous_physical_columns";
+        break;
+      }
+    }
   }
-  if (!IsOptionDisabled(effective_options, paimon::Options::DATA_EVOLUTION_ENABLED)) {
-    fallback_reason = "data_evolution_table";
-    return false;
-  }
-  if (!IsOptionDisabled(effective_options, paimon::Options::DELETION_VECTORS_ENABLED)) {
-    fallback_reason = "deletion_vectors_enabled";
-    return false;
-  }
-  if (splits.empty() || tasks.Size() != static_cast<rapidjson::SizeType>(splits.size())) {
-    fallback_reason = "empty_plan";
-    return false;
-  }
-
-  std::vector<ObFileScanDescriptor> descriptors;
-  descriptors.reserve(splits.size());
-  std::string plan_file_format;
-  for (const auto &split : splits) {
+  for (size_t i = 0; i < splits.size(); ++i) {
+    const auto &split = splits[i];
+    const auto data_split = std::dynamic_pointer_cast<paimon::DataSplit>(split);
+    const char *raw = data_split == nullptr          ? "unknown"
+                      : data_split->RawConvertible() ? "raw"
+                                                     : "nonraw";
     ObFileScanDescriptor descriptor;
-    const char *split_reason = nullptr;
-    if (!BuildObFileScanDescriptor(split, *schema, descriptor, split_reason)) {
-      fallback_reason = split_reason;
-      return false;
+    const char *reason = table_reason;
+    const bool native =
+        reason == nullptr &&
+        BuildObFileScanDescriptor(split, schema, descriptor, reason);
+    OBEXT_LOG_TRACE(
+        host,
+        "plugin split plan: schema_id=%ld "
+        "parent_split_id=%ld "
+        "raw=%s eligible=%d reason=%s reader=%s child_count=%ld",
+        schema.Id(), static_cast<int64_t>(i), raw,
+        native, native ? "eligible" : reason,
+        native ? descriptor.file_format.c_str() : "sdk",
+        native ? static_cast<int64_t>(descriptor.files.size()) : 1L);
+    // Qualification is atomic for the entire original split, including all
+    // files.
+    if (!native) {
+      continue;
     }
-    if (plan_file_format.empty()) {
-      plan_file_format = descriptor.file_format;
-    } else if (plan_file_format != descriptor.file_format) {
-      fallback_reason = "mixed_file_format";
-      return false;
-    }
-    descriptors.emplace_back(std::move(descriptor));
-  }
-
-  for (size_t i = 0; i < descriptors.size(); ++i) {
-    const auto &descriptor = descriptors[i];
     rapidjson::Value ob_file_scan(rapidjson::kObjectType);
     ob_file_scan.AddMember(
         rapidjson::StringRef(OB_EXT_K_OB_FILE_SCAN_VERSION), 1, allocator);
@@ -444,6 +401,10 @@ bool AppendObFileScanDescriptors(
           rapidjson::StringRef(OB_EXT_K_OB_FILE_SCAN_BYTE_SIZE), file.byte_size, allocator);
       file_value.AddMember(
           rapidjson::StringRef(OB_EXT_K_ROW_COUNT), file.row_count_, allocator);
+      if (file.cache_version > 0) {
+        file_value.AddMember(
+            rapidjson::StringRef(OB_EXT_K_OB_FILE_SCAN_CACHE_VERSION), file.cache_version, allocator);
+      }
       files.PushBack(file_value, allocator);
     }
     ob_file_scan.AddMember(rapidjson::StringRef(OB_EXT_K_FILES), files, allocator);
@@ -452,7 +413,6 @@ bool AppendObFileScanDescriptors(
         ob_file_scan,
         allocator);
   }
-  return true;
 }
 
 }  // namespace
@@ -464,7 +424,8 @@ int ScanTaskProducer::Produce(
     const std::map<std::string, std::string> &option_overrides,
     bool partition_filter_applied,
     const ObExtTableHostApi *host,
-    std::string &tasks_json)
+    std::string &tasks_json,
+    bool force_sdk)
 {
   int ret = OB_EXT_SUCCESS;
   tasks_json.clear();
@@ -491,55 +452,68 @@ int ScanTaskProducer::Produce(
       rapidjson::Value task(rapidjson::kObjectType);
       // Feed OB's optimizer real per-task stats (cardinality / auto-dop depend on
       // them; -1 collapses the row estimate to 1 and serializes PX plans).
-      // DataSplit carries per-file row_count/file_size from the manifest;
-      // non-data splits keep the -1 "unknown" fallback.
+      // Both supported split types carry data-file sizes from the manifest.
+      // An indexed split keeps its unknown row estimate: the underlying file
+      // row count does not describe the rows selected by the index.
       int64_t row_count = -1;
       int64_t byte_size = -1;
-      const std::shared_ptr<paimon::DataSplit> data_split =
+      std::shared_ptr<paimon::DataSplit> data_split =
           std::dynamic_pointer_cast<paimon::DataSplit>(split);
-      if (data_split != nullptr) {
-        row_count = 0;
-        byte_size = 0;
-        for (const auto &file_meta : data_split->GetFileList()) {
-          row_count += file_meta.row_count;
-          byte_size += file_meta.file_size;
+      const bool collect_row_count = data_split != nullptr;
+      if (data_split == nullptr) {
+        const auto indexed_split = std::dynamic_pointer_cast<paimon::IndexedSplit>(split);
+        if (indexed_split != nullptr) {
+          data_split = indexed_split->GetDataSplit();
         }
       }
-      task.AddMember(rapidjson::StringRef(OB_EXT_K_ROW_COUNT), row_count, allocator);
-      task.AddMember(rapidjson::StringRef(OB_EXT_K_BYTE_SIZE), byte_size, allocator);
-      task.AddMember(
-          rapidjson::StringRef(OB_EXT_K_FILES),
-          rapidjson::Value(rapidjson::kArrayType),
-          allocator);
-      task.AddMember(rapidjson::StringRef(OB_EXT_K_SPLITTABLE), false, allocator);
-      task.AddMember(
-          rapidjson::StringRef(OB_EXT_K_PLUGIN_SPLIT),
-          rapidjson::Value(
-              plugin_split.c_str(),
-              static_cast<rapidjson::SizeType>(plugin_split.size()),
-              allocator),
-          allocator);
-      if (OB_EXT_SUCCESS !=
-          (ret = AppendTaskPartitionValues(split, *schema, task, allocator))) {
-        OBEXT_LOG_WARN(host, "plan_create: invalid task partition values");
+      if (data_split == nullptr) {
+        ret = OB_EXT_INVALID_DATA;
+        OBEXT_LOG_WARN(host, "plan_create: split has no data-file metadata, ret=%d", ret);
       } else {
-        tasks.PushBack(task, allocator);
+        const auto files = data_split->GetFileList();
+        row_count = collect_row_count ? 0 : -1;
+        byte_size = 0;
+        for (size_t i = 0; ret == OB_EXT_SUCCESS && i < files.size(); ++i) {
+          const auto &file_meta = files[i];
+          if (file_meta.file_size < 0 || file_meta.file_size > INT64_MAX - byte_size) {
+            ret = OB_EXT_INVALID_DATA;
+            OBEXT_LOG_WARN(host, "plan_create: invalid or overflowing data-file size, ret=%d", ret);
+          } else {
+            byte_size += file_meta.file_size;
+            if (collect_row_count) {
+              row_count += file_meta.row_count;
+            }
+          }
+        }
+      }
+      if (ret == OB_EXT_SUCCESS) {
+        task.AddMember(rapidjson::StringRef(OB_EXT_K_ROW_COUNT), row_count, allocator);
+        task.AddMember(rapidjson::StringRef(OB_EXT_K_BYTE_SIZE), byte_size, allocator);
+        task.AddMember(
+            rapidjson::StringRef(OB_EXT_K_FILES),
+            rapidjson::Value(rapidjson::kArrayType),
+            allocator);
+        task.AddMember(rapidjson::StringRef(OB_EXT_K_SPLITTABLE), false, allocator);
+        task.AddMember(
+            rapidjson::StringRef(OB_EXT_K_PLUGIN_SPLIT),
+            rapidjson::Value(
+                plugin_split.c_str(),
+                static_cast<rapidjson::SizeType>(plugin_split.size()),
+                allocator),
+            allocator);
+        if (OB_EXT_SUCCESS !=
+            (ret = AppendTaskPartitionValues(split, *schema, task, allocator))) {
+          OBEXT_LOG_WARN(host, "plan_create: invalid task partition values");
+        } else {
+          tasks.PushBack(task, allocator);
+        }
       }
     }
   }
   if (ret == OB_EXT_SUCCESS) {
-    const char *ob_file_scan_fallback_reason = nullptr;
-    if (!AppendObFileScanDescriptors(
-            splits,
-            schema,
-            option_overrides,
-            tasks,
-            allocator,
-            ob_file_scan_fallback_reason)) {
-      OBEXT_LOG_TRACE(
-          host,
-          "plan_create: OB file scan unavailable: %s",
-          ob_file_scan_fallback_reason == nullptr ? "unknown" : ob_file_scan_fallback_reason);
+    if (!splits.empty()) {
+      AppendObFileScanDescriptors(
+          splits, *schema, option_overrides, tasks, allocator, force_sdk, host);
     }
     doc.AddMember(
         rapidjson::StringRef(OB_EXT_K_PARTITION_FILTER_APPLIED),

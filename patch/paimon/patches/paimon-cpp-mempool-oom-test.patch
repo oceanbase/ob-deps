@@ -1,8 +1,7 @@
-diff --git a/src/paimon/common/utils/arrow/mem_utils_test.cpp b/src/paimon/common/utils/arrow/mem_utils_test.cpp
 --- a/src/paimon/common/utils/arrow/mem_utils_test.cpp
 +++ b/src/paimon/common/utils/arrow/mem_utils_test.cpp
-@@ -71,4 +71,76 @@
-     ASSERT_EQ(50, pool->max_memory());
+@@ -145,4 +145,65 @@
+     ASSERT_TRUE(throw_pool->Reallocate(/*old_size=*/0, /*new_size=*/16, 64, &ptr).IsOutOfMemory());
  }
  
 +// A paimon MemoryPool that fails every allocation after `fail_after` successful
@@ -41,19 +40,6 @@ diff --git a/src/paimon/common/utils/arrow/mem_utils_test.cpp b/src/paimon/commo
 +    paimon::MemoryPool& inner_ = *paimon::GetDefaultPool();
 +};
 +
-+// The adaptor must surface allocation failure as arrow::Status::OutOfMemory
-+// instead of reporting success with a nullptr.
-+TEST(MemUtilsTest, TestAllocateFailure) {
-+    auto arrow_pool = GetArrowPool(std::shared_ptr<paimon::MemoryPool>(
-+        std::make_shared<FailingPool>(/*fail_after=*/0)));
-+    uint8_t* ptr = nullptr;
-+    auto st = arrow_pool->Allocate(16, /*alignment=*/64, &ptr);
-+    ASSERT_TRUE(st.IsOutOfMemory());
-+    ASSERT_EQ(nullptr, ptr);
-+    ASSERT_EQ(0, arrow_pool->bytes_allocated());
-+    ASSERT_EQ(0, arrow_pool->num_allocations());
-+}
-+
 +// Reallocate failure must keep *ptr pointing at the ORIGINAL buffer (ownership
 +// stays with the caller) and must not move the stats.
 +TEST(MemUtilsTest, TestReallocateFailureKeepsOriginal) {
@@ -71,6 +57,8 @@ diff --git a/src/paimon/common/utils/arrow/mem_utils_test.cpp b/src/paimon/commo
 +    ASSERT_EQ(original, ptr);  // original buffer not lost
 +    ASSERT_EQ(16, arrow_pool->bytes_allocated());  // stats unchanged
 +    ASSERT_EQ(1, arrow_pool->num_allocations());
++    ASSERT_EQ(16, arrow_pool->total_bytes_allocated());
++    ASSERT_EQ(16, arrow_pool->max_memory());
 +
 +    // The original buffer is still valid and freeable.
 +    arrow_pool->Free(ptr, 16, alignment);

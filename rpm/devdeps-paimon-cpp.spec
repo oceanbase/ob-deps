@@ -1,21 +1,23 @@
 Name: %(echo devdeps-paimon-cpp$ABI_FLAG)
-Version: %(echo $VERSION)
-Release: %(echo $RELEASE)%{?dist}
-Summary: Alibaba Paimon C++ client library and dependencies
+# RPM 版本来自平台参数，与内部 SDK 版本独立；例如包版本 0.1.5 内含 SDK 0.3.0。
+Version: %(echo $OB_PAIMON_PLUGIN_VERSION)
+Release: %(echo $OB_PAIMON_PLUGIN_RELEASE)%{?dist}
+Summary: Apache Paimon C++ client library and dependencies
 
 Group: oceanbase-devel/dependencies
 License: Apache-2.0
-URL: https://github.com/alibaba/paimon-cpp
+URL: https://github.com/apache/paimon-cpp
 
 %undefine _missing_build_ids_terminate_build
 %define _build_id_links compat
 %define __arch_install_post %{nil}
 %define debug_package %{nil}
 %define _prefix /usr/local/oceanbase/deps/devel
+# 与 helper 生成的集成源码包名称一致，此处使用 RPM 包版本。
 %define _src paimon-cpp-%{version}
 
 %description
-Paimon C++ library built for OceanBase devdeps (Ninja, old C++11 ABI, Jindo disabled).
+Paimon C++ library built for OceanBase devdeps (Unix Makefiles, bundled static dependencies, monolithic plugin).
 
 %install
 mkdir -p $RPM_BUILD_ROOT/%{_prefix}
@@ -24,12 +26,11 @@ mkdir -p $RPM_BUILD_ROOT/%{_prefix}
 export CFLAGS="-O2 -fPIC -z noexecstack -z now -pie -fstack-protector-strong"
 export CXXFLAGS="-O2 -fPIC -z noexecstack -z now -pie -fstack-protector-strong"
 export CPPFLAGS="${ABI_CXXFLAGS}"
-CPU_CORES=8
-ROOT_DIR=$OLDPWD/..
+CPU_CORES=${PAIMON_BUILD_JOBS:-8}
+ROOT_DIR=${PAIMON_BUILD_ROOT:?isolated build root required}
 
 cd $ROOT_DIR
-rm -rf %{_src}
-mkdir -p %{_src}
+mkdir %{_src}
 tar zxf %{_src}.tar.gz --strip-components=1 -C %{_src}
 cd %{_src}
 
@@ -37,19 +38,32 @@ cd %{_src}
 grep -v 'PAIMON_JINDOSDK' third_party/versions.txt > third_party/versions.txt.tmp
 mv -f third_party/versions.txt.tmp third_party/versions.txt
 
-# Offline: place third_party.tar.gz next to paimon-cpp-*.tar.gz ($ROOT_DIR); else download
+# 恢复旧平台 third_party.tar.gz 离线入口；仅复用下载包，避免覆盖新版脚本或复用旧编译产物。
 if [ -f "$ROOT_DIR/third_party.tar.gz" ]; then
-  tar -xf "$ROOT_DIR/third_party.tar.gz" --strip-components=1 -C third_party/
-else
-  bash third_party/download_dependencies.sh
+  mkdir "$ROOT_DIR/offline-third-party"
+  tar -xf "$ROOT_DIR/third_party.tar.gz" --strip-components=1 -C "$ROOT_DIR/offline-third-party"
 fi
+for cache_dir in "$ROOT_DIR/offline-third-party" "${PAIMON_DEPENDENCY_CACHE:-}"; do
+  [ -n "$cache_dir" ] || continue
+  for archive in "$cache_dir"/*.tar.gz "$cache_dir"/*.zip; do
+    [ ! -f "$archive" ] || cp "$archive" third_party/
+  done
+done
+# The downloader verifies each cached input against the pinned SHA-256.
+bash third_party/download_dependencies.sh
 
 rm -rf build && mkdir build && cd build
-cmake .. -DCMAKE_INSTALL_PREFIX=${RPM_BUILD_ROOT}/%{_prefix} \
+cmake .. -G "Unix Makefiles" -DCMAKE_INSTALL_LIBDIR=lib64 -DCMAKE_INSTALL_PREFIX=${RPM_BUILD_ROOT}/%{_prefix} \
          -DCMAKE_BUILD_TYPE=RelWithDebInfo \
          -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++ -static-libgcc -Wl,-rpath,\$ORIGIN" \
-         -DPAIMON_USE_CXX11_ABI=OFF \
+         -DPAIMON_USE_CXX11_ABI=$([ "${CXX_ABI:-0}" = 1 ] && echo ON || echo OFF) \
          -DPAIMON_BUILD_TESTS=OFF \
+         -DPAIMON_DEPENDENCY_SOURCE=BUNDLED \
+         -DPAIMON_DEPENDENCY_USE_SHARED=OFF \
+         -DPAIMON_ENABLE_ORC=ON -DPAIMON_ENABLE_AVRO=ON \
+         -DPAIMON_ENABLE_S3=OFF -DPAIMON_ENABLE_TANTIVY=OFF \
+         -DPAIMON_ENABLE_LUMINA=OFF -DPAIMON_ENABLE_LUCENE=OFF \
+         -DPAIMON_BUILD_BENCHMARKS=OFF \
          -DPAIMON_ENABLE_JINDO=OFF \
          -DPAIMON_BUILD_STATIC=ON \
          -DPAIMON_BUILD_SHARED=ON
@@ -104,7 +118,9 @@ $CXX -shared -fPIC -O2 -fstack-protector-strong \
   -Wl,-Bsymbolic -Wl,-z,defs -Wl,--gc-sections -Wl,-z,noexecstack -Wl,-z,now \
   -static-libstdc++ -static-libgcc -Wl,-rpath,\$ORIGIN \
   -ldl -lpthread -lm -lrt
-rm -rf bigso_tmp
+sha256sum ${PAIMON_A} relwithdebinfo/libpaimon_global_index*.a $(cat bigso_tmp/3rd_resolved.txt) > monolith-inputs.sha256
+# 保留验收使用的链接清单，清理已归档的临时对象文件。
+rm -f bigso_tmp/*.o
 
 make install
 
