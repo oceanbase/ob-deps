@@ -7,6 +7,8 @@ PROJECT_DIR=${1:-"$ROOT_DIR"}
 PROJECT_NAME=${2:-"devdeps-apache-arrow"}
 VERSION=${3:-"20.0.0"}
 RELEASE=${4:-"1"}
+OB_MIRROR_BASE=${OB_MIRROR_BASE:-"https://mirrors.aliyun.com/oceanbase"}
+OB_MIRROR_BASE=${OB_MIRROR_BASE%/}
 
 # Configure custom source file directory
 [ -n "$SOURCE_DIR" ] && mv $SOURCE_DIR/* $ROOT_DIR
@@ -33,14 +35,14 @@ if [ x"${arch}" == x"loongarch64" ]; then
     fi
     export loong_flag="-loong"
 elif [[ "${ID}"x == "alinux"x ]]; then
-    wget http://mirrors.aliyun.com/oceanbase/OceanBaseAlinux.repo -P /etc/yum.repos.d/
+    wget "${OB_MIRROR_BASE}/OceanBaseAlinux.repo" -P /etc/yum.repos.d/
     yum install obdevtools-cmake-3.30.3 -y
     yum install -y devdeps-apache-thrift-0.24.0
     dep_pkgs=(obdevtools-gcc9-9.3.0-152024092711.al)
     if [[ $VERSION == "20.0.0" ]]; then
         dep_pkgs=(obdevtools-gcc9-9.3.0-152024092711.al obdevtools-llvm-17.0.6-72025060300.al)
     fi
-    download_base_url="https://mirrors.aliyun.com/oceanbase/development-kit/al"
+    download_base_url="${OB_MIRROR_BASE}/development-kit/al"
     os_release=8
 else
     export OS_RELEASE=$(grep -Po '(?<=PRETTY_NAME=")[^"]+' /etc/os-release | sed 's/^ *//;s/ *$//')
@@ -54,7 +56,7 @@ else
         echo 'not 7'
     fi
     dep_pkgs=(obdevtools-gcc9-9.3.0-72024081318.el obdevtools-cmake-3.30.3-62025060510.el)
-    download_base_url="https://mirrors.aliyun.com/oceanbase/development-kit/el"
+    download_base_url="${OB_MIRROR_BASE}/development-kit/el"
     yum install -y devdeps-apache-thrift-0.24.0
     if [[ $VERSION == "20.0.0" ]]; then
        dep_pkgs=(obdevtools-gcc9-9.3.0-72024081318.el obdevtools-llvm-17.0.6-72025060300.el obdevtools-cmake-3.30.3-62025060510.el)

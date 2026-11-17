@@ -53,6 +53,20 @@ Building both variants requires two compilations. This layout applies to
 the standard Arrow 20.0.0 spec; the older versions and the separate Lakebase
 and LoongArch specs retain their existing layouts.
 
+The standard Arrow build entry point accepts `OB_MIRROR_BASE` to override
+the OceanBase repository file and toolchain RPM download base. It defaults
+to `https://mirrors.aliyun.com/oceanbase`. To use the OceanBase mirror:
+
+```bash
+OB_MIRROR_BASE=https://mirrors.oceanbase.com/oceanbase \
+  bash rpm/devdeps-apache-arrow-build.sh
+```
+
+A trailing slash is optional. This setting controls the `OceanBaseAlinux.repo`
+download and the `development-kit/al` and `development-kit/el` URLs; it does
+not rewrite repository URLs inside the downloaded file, CentOS system
+repositories, or Arrow's upstream source and bundled dependency URLs.
+
 ### Others
 
 Pkg 'devdeps-oblogmsg' has been opened source in GitHub https://github.com/oceanbase/oblogmsg ;
