@@ -33,9 +33,11 @@
 #include "paimon/catalog/identifier.h"
 #include "paimon/catalog/table.h"
 #include "paimon/common/predicate/literal_converter.h"
+#include "paimon/core/core_options.h"
 #include "paimon/core/schema/schema_manager.h"
 #include "paimon/core/schema/table_schema.h"
 #include "paimon/core/snapshot.h"
+#include "paimon/core/table/source/plan_impl.h"
 #include "paimon/core/utils/branch_manager.h"
 #include "paimon/core/utils/snapshot_manager.h"
 #include "paimon/defs.h"
@@ -1479,6 +1481,7 @@ struct PlanPinState {
   std::optional<int64_t> snapshot_id;
   int64_t schema_id = -1;
   std::shared_ptr<paimon::TableSchema> schema;
+  bool use_pinned_empty_scan = false;
 };
 
 int read_schema_at_latest_snapshot(const std::shared_ptr<paimon::FileSystem>& fs,
@@ -1571,6 +1574,69 @@ int pin_plan_to_latest_snapshot(const std::shared_ptr<paimon::FileSystem>& fs,
     } else {
       pin.schema = std::move(pinned_schema_ret).value();
     }
+  } else {
+    // Match TableScan::Create: load schema using the request branch, then merge
+    // table options with request overrides before resolving the scan
+    // branch/mode.
+    paimon::SchemaManager schema_manager(fs, table_uri, branch);
+    auto schema_ret = schema_manager.Latest();
+    if (!schema_ret.ok()) {
+      ret = OBEXT_FAIL_STATUS(schema_ret.status(), host,
+                              "plan_create: LatestSchema");
+    } else if (schema_ret.value().has_value()) {
+      auto table_schema = schema_ret.value().value();
+      auto merged_options = table_schema->Options();
+      for (const auto &option : options) {
+        merged_options[option.first] = option.second;
+      }
+      auto core_ret = paimon::CoreOptions::FromMap(merged_options, fs, {});
+      if (!core_ret.ok()) {
+        ret = OBEXT_FAIL_STATUS(core_ret.status(), host,
+                                "plan_create: CoreOptions");
+      } else {
+        const auto &core = core_ret.value();
+        const auto mode = core.GetStartupMode();
+        const std::string scan_branch =
+            paimon::BranchManager::NormalizeBranch(core.GetBranch());
+        if (scan_branch != branch) {
+          OBEXT_LOG_WARN(
+              host,
+              "plan_create: empty snapshot on schema branch '%s' with "
+              "a different scan branch '%s' is not supported",
+              branch.c_str(), scan_branch.c_str());
+          ret = OB_EXT_NOT_SUPPORTED;
+        } else {
+          // Only latest and explicit snapshot-id modes are empty when no
+          // snapshot exists; missing selectors and from-timestamp still fail in
+          // SDK CreatePlan.
+          const bool latest_mode = mode == paimon::StartupMode::LatestFull() ||
+                                   mode == paimon::StartupMode::Latest();
+          const bool snapshot_mode =
+              (mode == paimon::StartupMode::FromSnapshot() ||
+               mode == paimon::StartupMode::FromSnapshotFull()) &&
+              core.GetScanSnapshotId().has_value();
+          const bool tag_mode = mode == paimon::StartupMode::FromSnapshot() &&
+                                core.GetScanTagName().has_value();
+          pin.use_pinned_empty_scan = latest_mode || snapshot_mode;
+          if (pin.use_pinned_empty_scan) {
+            // Keep scan creation on the options used for the empty observation.
+            options[paimon::Options::BRANCH] = branch;
+            options[paimon::Options::SCAN_MODE] = mode.ToString();
+            if (snapshot_mode) {
+              options[paimon::Options::SCAN_SNAPSHOT_ID] =
+                  std::to_string(core.GetScanSnapshotId().value());
+            }
+          }
+          // Pin schema for empty-scan predicate checks and for tag splits
+          // (which can exist without a snapshot directory); leave timestamp
+          // unpinned so a racing first snapshot cannot pair with this schema.
+          if (pin.use_pinned_empty_scan || tag_mode) {
+            pin.schema = table_schema;
+          }
+        }
+      }
+    }
+    // If no schema exists, leave TableScan::Create to report the missing table.
   }
   return ret;
 }
@@ -1626,7 +1692,7 @@ int apply_plan_scan_predicate(paimon::ScanContextBuilder& builder, const char* p
 }
 
 int create_scan_plan(paimon::ScanContextBuilder& builder, const ObExtTableHostApi* host,
-                     std::shared_ptr<paimon::Plan>& plan)
+                     bool use_pinned_empty_scan, std::shared_ptr<paimon::Plan>& plan)
 {
   int ret = OB_EXT_SUCCESS;
   auto ctx_ret = builder.Finish();
@@ -1637,6 +1703,8 @@ int create_scan_plan(paimon::ScanContextBuilder& builder, const ObExtTableHostAp
     auto scan_ret = paimon::TableScan::Create(std::move(ctx_ret).value());
     if (!scan_ret.ok()) {
       ret = OBEXT_FAIL_STATUS(scan_ret.status(), host, "plan_create: TableScan::Create");
+    } else if (use_pinned_empty_scan) {
+      plan = paimon::PlanImpl::EmptyPlan();
     } else {
       OBEXT_LOG_INFO(host, "plan_create: before CreatePlan");
       auto plan_ret = scan_ret.value()->CreatePlan();
@@ -1979,7 +2047,7 @@ static int obext_plan_create(const char* table_uri, const char* options_json,
                                         exact_partition_range_applied);
         partition_filter_applied |= exact_partition_range_applied;
         if (OB_EXT_SUCC(ret)) {
-          ret = create_scan_plan(builder, host, plan);
+          ret = create_scan_plan(builder, host, pin.use_pinned_empty_scan, plan);
         }
       }
       if (OB_EXT_SUCC(ret)) {
