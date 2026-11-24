@@ -63,6 +63,7 @@ struct PartitionValue
 struct ObFileScanDescriptor
 {
   std::string file_format;
+  bool exact_row_count = false;
   std::vector<ObFileScanEntry> files;
 };
 
@@ -98,6 +99,13 @@ bool IsOptionDisabled(const std::map<std::string, std::string> &options, const c
   }
   const auto parsed = paimon::StringUtils::StringToValue<bool>(iter->second);
   return parsed.has_value() && !parsed.value();
+}
+
+bool HasDeletionFiles(const std::vector<std::optional<paimon::DeletionFile>> &deletion_files)
+{
+  return std::any_of(
+      deletion_files.begin(), deletion_files.end(),
+      [](const std::optional<paimon::DeletionFile> &file) { return file.has_value(); });
 }
 
 bool DetectObFileFormat(const std::string &file_path, std::string &file_format)
@@ -247,10 +255,21 @@ bool BuildObFileScanDescriptor(
     fallback_reason = "empty_file_list";
     return false;
   }
+  if (!impl->BeforeFiles().empty()) {
+    fallback_reason = "before_files";
+    return false;
+  }
+  if (HasDeletionFiles(impl->DeletionFiles()) ||
+      HasDeletionFiles(impl->BeforeDeletionFiles())) {
+    fallback_reason = "deletion_files";
+    return false;
+  }
 
+  descriptor.exact_row_count = false;
   descriptor.files.reserve(file_list.size());
   for (const auto &file_meta : file_list) {
-    if (file_meta.file_path.empty() || file_meta.file_size < 0 || file_meta.row_count < 0) {
+    if (file_meta.file_path.empty() || file_meta.file_size < 0 || file_meta.row_count < 0 ||
+        (file_meta.file_size == 0 && file_meta.row_count > 0)) {
       fallback_reason = "invalid_file_metadata";
       return false;
     }
@@ -298,6 +317,10 @@ bool BuildObFileScanDescriptor(
     descriptor.files.push_back({std::move(file_path), file_meta.file_size, file_meta.row_count,
                                 creation_time > 0 ? creation_time : 0});
   }
+  descriptor.exact_row_count =
+      schema.PrimaryKeys().empty() && descriptor.file_format == "parquet" &&
+      IsOptionDisabled(schema.Options(), paimon::Options::DELETION_VECTORS_ENABLED) &&
+      IsOptionDisabled(schema.Options(), paimon::Options::DATA_EVOLUTION_ENABLED);
   return true;
 }
 
@@ -366,10 +389,11 @@ void AppendObFileScanDescriptors(
         host,
         "plugin split plan: schema_id=%ld "
         "parent_split_id=%ld "
-        "raw=%s eligible=%d reason=%s reader=%s child_count=%ld",
+        "raw=%s eligible=%d reason=%s reader=%s exact_row_count=%d child_count=%ld",
         schema.Id(), static_cast<int64_t>(i), raw,
         native, native ? "eligible" : reason,
         native ? descriptor.file_format.c_str() : "sdk",
+        native && descriptor.exact_row_count ? 1 : 0,
         native ? static_cast<int64_t>(descriptor.files.size()) : 1L);
     // Qualification is atomic for the entire original split, including all
     // files.
@@ -386,6 +410,10 @@ void AppendObFileScanDescriptors(
             static_cast<rapidjson::SizeType>(descriptor.file_format.size()),
             allocator),
         allocator);
+    if (descriptor.exact_row_count) {
+      ob_file_scan.AddMember(
+          rapidjson::StringRef(OB_EXT_K_OB_FILE_SCAN_EXACT_ROW_COUNT), true, allocator);
+    }
 
     rapidjson::Value files(rapidjson::kArrayType);
     for (const auto &file : descriptor.files) {

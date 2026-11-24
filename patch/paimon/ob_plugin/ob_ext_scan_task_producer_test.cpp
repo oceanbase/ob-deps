@@ -148,6 +148,12 @@ TEST_P(NativeFileFormatTest, EmitsPartitionTupleAndMultiFileObFileScan)
   const rapidjson::Value &ob_file_scan = tasks[0][OB_EXT_K_OB_FILE_SCAN];
   EXPECT_EQ(1, ob_file_scan[OB_EXT_K_OB_FILE_SCAN_VERSION].GetInt());
   EXPECT_STREQ(format.c_str(), ob_file_scan[OB_EXT_K_OB_FILE_SCAN_FORMAT].GetString());
+  if (format == "parquet") {
+    ASSERT_TRUE(ob_file_scan.HasMember(OB_EXT_K_OB_FILE_SCAN_EXACT_ROW_COUNT));
+    EXPECT_TRUE(ob_file_scan[OB_EXT_K_OB_FILE_SCAN_EXACT_ROW_COUNT].GetBool());
+  } else {
+    EXPECT_FALSE(ob_file_scan.HasMember(OB_EXT_K_OB_FILE_SCAN_EXACT_ROW_COUNT));
+  }
   const rapidjson::Value &ob_files = ob_file_scan[OB_EXT_K_FILES];
   ASSERT_EQ(2U, ob_files.Size());
   EXPECT_EQ(3, ob_files[0][OB_EXT_K_ROW_COUNT].GetInt64());
@@ -532,6 +538,225 @@ TEST(ObExtScanTaskProducerTest, DeleteRowsKeepPluginTask)
   ASSERT_EQ(1U, tasks.Size());
   EXPECT_TRUE(tasks[0].HasMember(OB_EXT_K_PLUGIN_SPLIT));
   EXPECT_FALSE(tasks[0].HasMember(OB_EXT_K_OB_FILE_SCAN));
+}
+
+namespace {
+void ProduceAndParseSingleSplit(
+    const std::shared_ptr<paimon::TableSchema> &schema,
+    const std::shared_ptr<paimon::Split> &split,
+    const std::map<std::string, std::string> &option_overrides,
+    rapidjson::Document &result)
+{
+  auto plan = std::make_shared<paimon::PlanImpl>(
+      std::optional<int64_t>(0),
+      std::vector<std::shared_ptr<paimon::Split>>{split});
+  ObExtTableHostApi host = {};
+  std::string tasks_json;
+  ASSERT_EQ(OB_EXT_SUCCESS,
+            ScanTaskProducer::Produce(
+                plan, paimon::GetDefaultPool(), schema, option_overrides, false, &host, tasks_json));
+  result.Parse(tasks_json.data(), tasks_json.size());
+  ASSERT_FALSE(result.HasParseError());
+  ASSERT_EQ(1U, result[OB_EXT_K_TASKS].Size());
+}
+}  // namespace
+
+TEST(ObExtScanTaskProducerTest, ZeroRowAppendParquetEmitsExactRowCount)
+{
+  auto schema_result = paimon::TableSchema::Create(
+      0, arrow::schema({arrow::field("id", arrow::int64())}), {}, {}, {});
+  ASSERT_TRUE(schema_result.ok());
+  std::shared_ptr<paimon::TableSchema> schema(std::move(schema_result).value());
+  auto file = paimon::DataFileMeta::ForAppend(
+      "empty.parquet", 128, 0, paimon::SimpleStats::EmptyStats(), 0, 0, 0,
+      paimon::FileSource::Append(), std::nullopt, std::nullopt, std::nullopt, std::nullopt);
+  ASSERT_TRUE(file.ok());
+  auto split = paimon::DataSplitImpl::Builder(
+      paimon::BinaryRow::EmptyRow(), 0, "oss://bucket/table/bucket-0", {file.value()})
+      .RawConvertible(true)
+      .Build();
+  ASSERT_TRUE(split.ok());
+
+  rapidjson::Document result;
+  ProduceAndParseSingleSplit(schema, split.value(), {}, result);
+  const auto &ob_file_scan = result[OB_EXT_K_TASKS][0][OB_EXT_K_OB_FILE_SCAN];
+  ASSERT_TRUE(ob_file_scan.HasMember(OB_EXT_K_OB_FILE_SCAN_EXACT_ROW_COUNT));
+  EXPECT_TRUE(ob_file_scan[OB_EXT_K_OB_FILE_SCAN_EXACT_ROW_COUNT].GetBool());
+  EXPECT_EQ(0, ob_file_scan[OB_EXT_K_FILES][0][OB_EXT_K_ROW_COUNT].GetInt64());
+}
+
+TEST(ObExtScanTaskProducerTest, ContradictoryZeroBytePositiveRowsFallsBackToSdk)
+{
+  auto schema_result = paimon::TableSchema::Create(
+      0, arrow::schema({arrow::field("id", arrow::int64())}), {}, {}, {});
+  ASSERT_TRUE(schema_result.ok());
+  std::shared_ptr<paimon::TableSchema> schema(std::move(schema_result).value());
+  auto file = paimon::DataFileMeta::ForAppend(
+      "bad.parquet", 0, 5, paimon::SimpleStats::EmptyStats(), 0, 0, 0,
+      paimon::FileSource::Append(), std::nullopt, std::nullopt, std::nullopt, std::nullopt);
+  ASSERT_TRUE(file.ok());
+  auto split = paimon::DataSplitImpl::Builder(
+      paimon::BinaryRow::EmptyRow(), 0, "oss://bucket/table/bucket-0", {file.value()})
+      .RawConvertible(true)
+      .Build();
+  ASSERT_TRUE(split.ok());
+
+  rapidjson::Document result;
+  ProduceAndParseSingleSplit(schema, split.value(), {}, result);
+  const auto &task = result[OB_EXT_K_TASKS][0];
+  EXPECT_TRUE(task.HasMember(OB_EXT_K_PLUGIN_SPLIT));
+  EXPECT_FALSE(task.HasMember(OB_EXT_K_OB_FILE_SCAN));
+}
+
+TEST(ObExtScanTaskProducerTest, PrimaryKeyRawConvertibleParquetOmitsExactRowCount)
+{
+  auto schema_result = paimon::TableSchema::Create(
+      0, arrow::schema({arrow::field("id", arrow::int64()), arrow::field("v", arrow::utf8())}),
+      {}, {"id"}, {});
+  ASSERT_TRUE(schema_result.ok());
+  std::shared_ptr<paimon::TableSchema> schema(std::move(schema_result).value());
+  auto file_res = paimon::DataFileMeta::ForAppend(
+      "pk.parquet", 256, 4, paimon::SimpleStats::EmptyStats(), 0, 0, 0,
+      paimon::FileSource::Append(), std::nullopt, std::nullopt, std::nullopt, std::nullopt);
+  ASSERT_TRUE(file_res.ok());
+  auto file = std::move(file_res).value();
+  file->delete_row_count = 0;
+  auto split = paimon::DataSplitImpl::Builder(
+      paimon::BinaryRow::EmptyRow(), 0, "oss://bucket/table/bucket-0", {file})
+      .RawConvertible(true)
+      .Build();
+  ASSERT_TRUE(split.ok());
+
+  rapidjson::Document result;
+  ProduceAndParseSingleSplit(schema, split.value(), {}, result);
+  const auto &task = result[OB_EXT_K_TASKS][0];
+  ASSERT_TRUE(task.HasMember(OB_EXT_K_OB_FILE_SCAN));
+  EXPECT_FALSE(task[OB_EXT_K_OB_FILE_SCAN].HasMember(OB_EXT_K_OB_FILE_SCAN_EXACT_ROW_COUNT));
+}
+
+TEST(ObExtScanTaskProducerTest, DeletionFileOrBeforeFilesFallBackToSdkEvenIfDvDisabled)
+{
+  auto schema_result = paimon::TableSchema::Create(
+      0, arrow::schema({arrow::field("id", arrow::int64())}), {}, {},
+      {{paimon::Options::DELETION_VECTORS_ENABLED, "false"}});
+  ASSERT_TRUE(schema_result.ok());
+  std::shared_ptr<paimon::TableSchema> schema(std::move(schema_result).value());
+  auto file = paimon::DataFileMeta::ForAppend(
+      "a.parquet", 256, 4, paimon::SimpleStats::EmptyStats(), 0, 0, 0,
+      paimon::FileSource::Append(), std::nullopt, std::nullopt, std::nullopt, std::nullopt);
+  ASSERT_TRUE(file.ok());
+
+  {
+    auto split = paimon::DataSplitImpl::Builder(
+        paimon::BinaryRow::EmptyRow(), 0, "oss://bucket/table/bucket-0", {file.value()})
+        .WithDataDeletionFiles({paimon::DeletionFile("dv-0.bin", 0, 12, 1)})
+        .RawConvertible(true)
+        .Build();
+    ASSERT_TRUE(split.ok());
+    rapidjson::Document result;
+    ProduceAndParseSingleSplit(schema, split.value(), {}, result);
+    const auto &task = result[OB_EXT_K_TASKS][0];
+    EXPECT_TRUE(task.HasMember(OB_EXT_K_PLUGIN_SPLIT));
+    EXPECT_FALSE(task.HasMember(OB_EXT_K_OB_FILE_SCAN));
+  }
+
+  {
+    auto before = paimon::DataFileMeta::ForAppend(
+        "before.parquet", 128, 2, paimon::SimpleStats::EmptyStats(), 0, 0, 0,
+        paimon::FileSource::Append(), std::nullopt, std::nullopt, std::nullopt, std::nullopt);
+    ASSERT_TRUE(before.ok());
+    auto split = paimon::DataSplitImpl::Builder(
+        paimon::BinaryRow::EmptyRow(), 0, "oss://bucket/table/bucket-0", {file.value()})
+        .WithBeforeFiles({before.value()})
+        .RawConvertible(true)
+        .Build();
+    ASSERT_TRUE(split.ok());
+    rapidjson::Document result;
+    ProduceAndParseSingleSplit(schema, split.value(), {}, result);
+    const auto &task = result[OB_EXT_K_TASKS][0];
+    EXPECT_TRUE(task.HasMember(OB_EXT_K_PLUGIN_SPLIT));
+    EXPECT_FALSE(task.HasMember(OB_EXT_K_OB_FILE_SCAN));
+  }
+
+  {
+    auto split = paimon::DataSplitImpl::Builder(
+        paimon::BinaryRow::EmptyRow(), 0, "oss://bucket/table/bucket-0", {file.value()})
+        .WithBeforeDeletionFiles({paimon::DeletionFile("dv-before.bin", 0, 12, 1)})
+        .RawConvertible(true)
+        .Build();
+    ASSERT_TRUE(split.ok());
+    rapidjson::Document result;
+    ProduceAndParseSingleSplit(schema, split.value(), {}, result);
+    const auto &task = result[OB_EXT_K_TASKS][0];
+    EXPECT_TRUE(task.HasMember(OB_EXT_K_PLUGIN_SPLIT));
+    EXPECT_FALSE(task.HasMember(OB_EXT_K_OB_FILE_SCAN));
+  }
+}
+
+TEST(ObExtScanTaskProducerTest, DvAndDataEvolutionTablesStayOnSdkFallback)
+{
+  const std::vector<const char *> sdk_options = {
+      paimon::Options::DELETION_VECTORS_ENABLED,
+      paimon::Options::DATA_EVOLUTION_ENABLED};
+  for (const char *opt : sdk_options) {
+    SCOPED_TRACE(opt);
+    auto schema_result = paimon::TableSchema::Create(
+        0, arrow::schema({arrow::field("id", arrow::int64())}), {}, {}, {{opt, "true"}});
+    ASSERT_TRUE(schema_result.ok());
+    std::shared_ptr<paimon::TableSchema> schema(std::move(schema_result).value());
+    auto file = paimon::DataFileMeta::ForAppend(
+        "a.parquet", 256, 4, paimon::SimpleStats::EmptyStats(), 0, 0, 0,
+        paimon::FileSource::Append(), std::nullopt, std::nullopt, std::nullopt, std::nullopt);
+    ASSERT_TRUE(file.ok());
+    auto split = paimon::DataSplitImpl::Builder(
+        paimon::BinaryRow::EmptyRow(), 0, "oss://bucket/table/bucket-0", {file.value()})
+        .RawConvertible(true)
+        .Build();
+    ASSERT_TRUE(split.ok());
+
+    rapidjson::Document result;
+    ProduceAndParseSingleSplit(schema, split.value(), {}, result);
+    const auto &task = result[OB_EXT_K_TASKS][0];
+    EXPECT_TRUE(task.HasMember(OB_EXT_K_PLUGIN_SPLIT));
+    EXPECT_FALSE(task.HasMember(OB_EXT_K_OB_FILE_SCAN));
+  }
+}
+
+namespace {
+void AssertSchemaEnabledOverriddenFalseDisablesExactRowCount(const char *option_key)
+{
+  auto schema_result = paimon::TableSchema::Create(
+      0, arrow::schema({arrow::field("id", arrow::int64())}), {}, {}, {{option_key, "true"}});
+  ASSERT_TRUE(schema_result.ok());
+  std::shared_ptr<paimon::TableSchema> schema(std::move(schema_result).value());
+  auto file = paimon::DataFileMeta::ForAppend(
+      "a.parquet", 256, 4, paimon::SimpleStats::EmptyStats(), 0, 0, 0,
+      paimon::FileSource::Append(), std::nullopt, std::nullopt, std::nullopt, std::nullopt);
+  ASSERT_TRUE(file.ok());
+  auto split = paimon::DataSplitImpl::Builder(
+      paimon::BinaryRow::EmptyRow(), 0, "oss://bucket/table/bucket-0", {file.value()})
+      .RawConvertible(true)
+      .Build();
+  ASSERT_TRUE(split.ok());
+
+  rapidjson::Document result;
+  ProduceAndParseSingleSplit(schema, split.value(), {{option_key, "false"}}, result);
+  const auto &task = result[OB_EXT_K_TASKS][0];
+  ASSERT_TRUE(task.HasMember(OB_EXT_K_OB_FILE_SCAN));
+  EXPECT_FALSE(task[OB_EXT_K_OB_FILE_SCAN].HasMember(OB_EXT_K_OB_FILE_SCAN_EXACT_ROW_COUNT));
+}
+}  // namespace
+
+TEST(ObExtScanTaskProducerTest, SchemaDvEnabledOverriddenFalseDisablesExactRowCount)
+{
+  AssertSchemaEnabledOverriddenFalseDisablesExactRowCount(
+      paimon::Options::DELETION_VECTORS_ENABLED);
+}
+
+TEST(ObExtScanTaskProducerTest, SchemaDataEvolutionEnabledOverriddenFalseDisablesExactRowCount)
+{
+  AssertSchemaEnabledOverriddenFalseDisablesExactRowCount(
+      paimon::Options::DATA_EVOLUTION_ENABLED);
 }
 
 TEST(ObExtScanTaskProducerTest, NonRawConvertibleSplitKeepsPluginTask)
