@@ -103,6 +103,9 @@ static const char *const OB_EXT_K_OB_FILE_SCAN_BYTE_SIZE = "byte_size";
 static const char *const OB_EXT_K_OB_FILE_SCAN_CACHE_VERSION = "cache_version";
 // read_projection (OB->plugin): {"field_ids":[..]} (null/absent -> read all).
 static const char *const OB_EXT_K_FIELD_IDS   = "field_ids";
+// Opt-in exact source file URL per emitted row; appended as a dictionary column.
+static const char *const OB_EXT_K_FILE_URL = "include_file_url";
+static const char *const OB_EXT_FILE_URL_FIELD = "__ob_ext_file_url";
 
 // Predicate-tree JSON (OB->plugin), shared by predicate_json and
 // partition_filter_json. See the protocol comment in ob_external_table_plugin.h
