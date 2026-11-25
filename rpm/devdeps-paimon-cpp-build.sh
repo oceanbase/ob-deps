@@ -108,7 +108,7 @@ cd "$staging"
 
 # 应用兼容补丁并反向检查；限制 Git 向上查找，避免命中外层仓库。
 # string-type-mapping 保留 VARCHAR(n)/CHAR(n) 精度（各自独立的 metadata 通道），供 OB 插件的长度映射使用。
-for patch_name in orc-timezone identifier-core download-mirror mempool-oom-test raw-convertible string-type-mapping; do
+for patch_name in orc-timezone identifier-core download-mirror mempool-oom-test raw-convertible string-type-mapping ob-file-url; do
   patch_file="$ROOT_DIR/patch/paimon/patches/paimon-cpp-$patch_name.patch"
   # 补丁打不上必须立刻失败，禁止静默跳过产出缺陷包。
   if ! GIT_CEILING_DIRECTORIES="$PAIMON_BUILD_ROOT" git apply --whitespace=nowarn "$patch_file"; then

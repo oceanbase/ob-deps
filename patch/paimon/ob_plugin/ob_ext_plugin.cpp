@@ -21,6 +21,7 @@
 #include "ob_ext_plugin_host.h"
 #include "ob_ext_plugin_logger.h"
 #include "ob_ext_scan_task_producer.h"
+#include "ob_file_url_reader.h"
 
 #include <arrow/api.h>
 #include <arrow/c/bridge.h>
@@ -86,6 +87,7 @@ struct ObExtTableReaderWorkerState
   std::string table_uri_;
   std::map<std::string, std::string> options_;
   std::vector<int32_t> field_ids_;   // read projection; empty -> read all columns
+  bool file_url_only_ = false;       // explicit empty business projection with URL requested
   int64_t schema_id_ = -1;           // pinned read schema; -1 -> latest
 };
 
@@ -335,9 +337,12 @@ int parse_options_json(const char* options_json, std::map<std::string, std::stri
 }
 
 int parse_field_ids_projection(const char* projection_json, std::vector<int32_t>& field_ids,
+                               bool& include_file_url, bool& file_url_only,
                                const ObExtTableHostApi* host)
 {
   field_ids.clear();
+  include_file_url = false;
+  file_url_only = false;
   if (is_empty_json(projection_json)) {
     return OB_EXT_SUCCESS;
   }
@@ -346,6 +351,11 @@ int parse_field_ids_projection(const char* projection_json, std::vector<int32_t>
   if (doc.HasParseError() || !doc.IsObject()) {
     OBEXT_LOG_WARN(host, "parse_field_ids_projection: read_projection_json must be a JSON object");
     return OB_EXT_INVALID_ARGUMENT;
+  }
+  auto url_it = doc.FindMember(OB_EXT_K_FILE_URL);
+  if (url_it != doc.MemberEnd()) {
+    if (!url_it->value.IsBool()) return OB_EXT_INVALID_ARGUMENT;
+    include_file_url = url_it->value.GetBool();
   }
   auto it = doc.FindMember(OB_EXT_K_FIELD_IDS);
   if (it == doc.MemberEnd() || it->value.IsNull()) {
@@ -362,6 +372,7 @@ int parse_field_ids_projection(const char* projection_json, std::vector<int32_t>
     }
     field_ids.push_back(v.GetInt());
   }
+  file_url_only = include_file_url && field_ids.empty();
   return OB_EXT_SUCCESS;
 }
 
@@ -1722,6 +1733,7 @@ int create_scan_plan(paimon::ScanContextBuilder& builder, const ObExtTableHostAp
 
 int apply_reader_predicate(paimon::ReadContextBuilder& builder,
                            const ObExtTableReaderWorkerState* worker,
+                           const std::vector<int32_t>& read_field_ids,
                            const std::string& predicate_json,
                            const std::shared_ptr<paimon::TableSchema>& pinned_schema,
                            const ObExtTableHostApi* host)
@@ -1746,7 +1758,7 @@ int apply_reader_predicate(paimon::ReadContextBuilder& builder,
       if (pred_schema == nullptr) {
         OBEXT_LOG_INFO(host, "reader_open_scan: no latest schema; skip reader pushdown");
       } else if (parse_predicate_json(
-                     predicate_json.c_str(), pred_schema, worker->field_ids_, predicate, host,
+                     predicate_json.c_str(), pred_schema, read_field_ids, predicate, host,
                      false /*require_full_conversion: OB keeps the full storage residual*/)
                  && predicate != nullptr) {
         builder.SetPredicate(predicate);
@@ -1785,6 +1797,7 @@ int build_table_read(const ObExtTableReaderWorkerState* worker,
   }
 
   paimon::ReadContextBuilder builder(worker->table_uri_);
+  std::vector<int32_t> read_field_ids = worker->field_ids_;
   if (OB_EXT_SUCC(ret)) {
     builder.SetOptions(worker->options_)
         .WithMemoryPool(worker->pool_)
@@ -1798,11 +1811,28 @@ int build_table_read(const ObExtTableReaderWorkerState* worker,
         builder.SetTableSchema(std::move(js_ret).value());
       }
     }
-    if (OB_EXT_SUCC(ret) && !worker->field_ids_.empty()) {
-      builder.SetReadFieldIds(worker->field_ids_);
+    if (OB_EXT_SUCC(ret) && worker->file_url_only_) {
+      // The split's schema is pinned to its snapshot. Field 0 may have been dropped.
+      if (pinned_schema == nullptr) {
+        OBEXT_LOG_WARN(host, "reader_open_scan: URL-only projection needs a pinned schema");
+        ret = OB_EXT_ERR_UNEXPECTED;
+      } else if (pinned_schema->PrimaryKeys().empty()) {
+        OBEXT_LOG_WARN(host, "reader_open_scan: SDK file URL is unsupported for append-only tables");
+        ret = OB_EXT_NOT_SUPPORTED;
+      } else {
+        auto field = pinned_schema->GetField(pinned_schema->PrimaryKeys().front());
+        if (!field.ok()) {
+          ret = OBEXT_FAIL_STATUS(field.status(), host, "reader_open_scan: first primary key");
+        } else {
+          read_field_ids.push_back(field.value().Id());
+        }
+      }
+    }
+    if (OB_EXT_SUCC(ret) && !read_field_ids.empty()) {
+      builder.SetReadFieldIds(read_field_ids);
     }
     if (OB_EXT_SUCC(ret)) {
-      ret = apply_reader_predicate(builder, worker, predicate_json, pinned_schema, host);
+      ret = apply_reader_predicate(builder, worker, read_field_ids, predicate_json, pinned_schema, host);
     }
   }
   if (OB_EXT_SUCC(ret)) {
@@ -2121,6 +2151,7 @@ static int obext_reader_create(
         }
       }
       // Reader-lifetime configuration: parse once, store in worker state.
+      bool include_file_url = false;
       if (OB_EXT_SUCC(ret)) {
         worker->table_uri_ = table_uri;
         if (OB_EXT_SUCCESS
@@ -2131,11 +2162,14 @@ static int obext_reader_create(
           OBEXT_LOG_WARN(host, "reader_create: extract schema_id failed, ret=%d", ret);
         } else if (OB_EXT_SUCCESS
                    != (ret = parse_field_ids_projection(
-                           read_projection_json, worker->field_ids_, host))) {
+                           read_projection_json, worker->field_ids_, include_file_url,
+                           worker->file_url_only_, host))) {
           OBEXT_LOG_WARN(host, "reader_create: parse read_projection failed, ret=%d", ret);
         }
       }
       if (OB_EXT_SUCC(ret)) {
+        // Override any table option: only the host projection enables this private path.
+        worker->options_[paimon::kObFileUrlOption] = include_file_url ? "true" : "false";
         *out_worker = worker.release();
         *out_scan = scan.release();
         *out_task = task.release();

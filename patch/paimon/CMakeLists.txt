@@ -471,6 +471,15 @@ if(PAIMON_BUILD_TESTS)
                     fmt
                     ${GTEST_LINK_TOOLCHAIN})
 
+    add_paimon_test(ob_file_url_read_test
+                    SOURCES
+                    ob_plugin/ob_file_url_read_test.cpp
+                    STATIC_LINK_LIBS
+                    paimon_shared
+                    test_utils_static
+                    ${TEST_STATIC_LINK_LIBS}
+                    ${GTEST_LINK_TOOLCHAIN})
+
     add_paimon_test(ob_ext_plugin_host_test
                     SOURCES
                     ob_plugin/ob_ext_plugin_host_test.cpp

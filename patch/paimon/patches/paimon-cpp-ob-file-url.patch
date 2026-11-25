@@ -1,0 +1,402 @@
+--- a/src/paimon/core/io/key_value_data_file_record_reader.cpp
++++ b/src/paimon/core/io/key_value_data_file_record_reader.cpp
+@@ -25,6 +25,9 @@
+ #include "arrow/array/array_dict.h"
+ #include "arrow/array/array_nested.h"
+ #include "arrow/array/array_primitive.h"
++#include "arrow/array/util.h"
++#include "arrow/scalar.h"
++#include "paimon/common/utils/arrow/mem_utils.h"
+ #include "arrow/c/abi.h"
+ #include "arrow/c/bridge.h"
+ #include "arrow/type.h"
+@@ -36,14 +39,16 @@
+ #include "paimon/common/utils/arrow/arrow_utils.h"
+ #include "paimon/common/utils/arrow/status_utils.h"
+ #include "paimon/status.h"
++#include "paimon/ob_plugin/ob_file_url_reader.h"
+ namespace paimon {
+ class MemoryPool;
+ 
+ KeyValueDataFileRecordReader::KeyValueDataFileRecordReader(
+     std::unique_ptr<FileBatchReader>&& reader, const std::shared_ptr<arrow::Schema>& key_schema,
+     const std::shared_ptr<arrow::Schema>& value_schema, int32_t level,
+-    const std::shared_ptr<MemoryPool>& pool)
++    const std::shared_ptr<MemoryPool>& pool, int32_t ob_source_id)
+     : level_(level),
++      ob_source_id_(ob_source_id),
+       pool_(pool),
+       reader_(std::move(reader)),
+       key_schema_(key_schema),
+@@ -138,6 +143,13 @@
+         value_fields.emplace_back(field_array);
+     }
+ 
++    if (ob_source_id_ >= 0) {
++        std::shared_ptr<arrow::MemoryPool> arrow_pool = GetArrowPool(pool_);
++        arrow::Int32Scalar source_id(ob_source_id_);
++        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(std::shared_ptr<arrow::Array> source_ids,
++            arrow::MakeArrayFromScalar(source_id, data_batch->length(), arrow_pool.get()));
++        value_fields.push_back(ObHoldSourcePool(source_ids, arrow_pool));
++    }
+     selection_bitmap_ = std::move(bitmap);
+     key_ctx_ = std::make_shared<ColumnarBatchContext>(key_fields, pool_);
+     value_ctx_ = std::make_shared<ColumnarBatchContext>(value_fields, pool_);
+--- a/src/paimon/core/io/key_value_data_file_record_reader.h
++++ b/src/paimon/core/io/key_value_data_file_record_reader.h
+@@ -52,7 +52,7 @@
+     KeyValueDataFileRecordReader(std::unique_ptr<FileBatchReader>&& reader,
+                                  const std::shared_ptr<arrow::Schema>& key_schema,
+                                  const std::shared_ptr<arrow::Schema>& value_schema, int32_t level,
+-                                 const std::shared_ptr<MemoryPool>& pool);
++                                 const std::shared_ptr<MemoryPool>& pool, int32_t ob_source_id = -1);
+ 
+     class Iterator : public KeyValueRecordReader::Iterator {
+      public:
+@@ -84,6 +84,7 @@
+ 
+  private:
+     int32_t level_;
++    int32_t ob_source_id_;
+     std::shared_ptr<MemoryPool> pool_;
+     std::unique_ptr<FileBatchReader> reader_;
+     std::shared_ptr<arrow::Schema> key_schema_;
+--- a/src/paimon/core/operation/abstract_split_read.cpp
++++ b/src/paimon/core/operation/abstract_split_read.cpp
+@@ -79,7 +79,8 @@
+     const std::shared_ptr<arrow::Schema>& read_schema, const std::shared_ptr<Predicate>& predicate,
+     DeletionVector::Factory dv_factory, const std::optional<std::vector<Range>>& row_ranges,
+     const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
+-    const std::map<std::string, std::string>& extra_format_options) const {
++    const std::map<std::string, std::string>& extra_format_options,
++    std::vector<std::string>* selected_paths) const {
+     if (data_files.empty()) {
+         return std::vector<std::unique_ptr<FileBatchReader>>();
+     }
+@@ -100,6 +101,7 @@
+                                      field_mapping_builder.get(), dv_factory, row_ranges,
+                                      data_file_path_factory));
+         if (file_reader) {
++            if (selected_paths) selected_paths->push_back(data_file_path);
+             raw_file_readers.push_back(std::move(file_reader));
+         }
+     }
+--- a/src/paimon/core/operation/abstract_split_read.h
++++ b/src/paimon/core/operation/abstract_split_read.h
+@@ -72,7 +72,8 @@
+         const std::shared_ptr<Predicate>& predicate, DeletionVector::Factory dv_factory,
+         const std::optional<std::vector<Range>>& row_ranges,
+         const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
+-        const std::map<std::string, std::string>& extra_format_options) const;
++        const std::map<std::string, std::string>& extra_format_options,
++        std::vector<std::string>* selected_paths = nullptr) const;
+ 
+  protected:
+     AbstractSplitRead(const std::shared_ptr<FileStorePathFactory>& path_factory,
+--- a/src/paimon/core/operation/merge_file_split_read.cpp
++++ b/src/paimon/core/operation/merge_file_split_read.cpp
+@@ -43,6 +43,7 @@
+ #include "paimon/core/io/async_key_value_projection_reader.h"
+ #include "paimon/core/io/concat_key_value_record_reader.h"
+ #include "paimon/core/io/data_file_meta.h"
++#include "paimon/core/io/data_file_path_factory.h"
+ #include "paimon/core/io/key_value_data_file_record_reader.h"
+ #include "paimon/core/io/key_value_projection_consumer.h"
+ #include "paimon/core/io/key_value_projection_reader.h"
+@@ -56,6 +57,7 @@
+ #include "paimon/core/mergetree/drop_delete_reader.h"
+ #include "paimon/core/mergetree/sorted_run.h"
+ #include "paimon/core/operation/internal_read_context.h"
++#include "paimon/ob_plugin/ob_file_url_reader.h"
+ #include "paimon/core/options/merge_engine.h"
+ #include "paimon/core/options/sort_engine.h"
+ #include "paimon/core/schema/schema_manager.h"
+@@ -148,12 +150,31 @@
+         path_factory_->CreateDataFilePathFactory(data_split->Partition(), data_split->Bucket()));
+     std::unique_ptr<BatchReader> batch_reader;
+     if (data_split->IsStreaming() || data_split->Bucket() == BucketModeDefine::POSTPONE_BUCKET) {
++        if (ObFileUrlRequested(options_.ToMap())) {
++            return Status::NotImplemented("OB file URL does not support streaming or postpone splits");
++        }
+         PAIMON_ASSIGN_OR_RAISE(
+             batch_reader,
+             CreateNoMergeReader(data_split, /*only_filter_key=*/data_split->IsStreaming(),
+                                 data_file_path_factory));
+     } else {
+-        PAIMON_ASSIGN_OR_RAISE(batch_reader, CreateMergeReader(data_split, data_file_path_factory));
++        std::shared_ptr<ObFileUrlSources> source_paths;
++        if (ObFileUrlRequested(options_.ToMap())) {
++            source_paths = std::make_shared<ObFileUrlSources>();
++            for (const auto& file : data_split->DataFiles()) {
++                const auto path = data_file_path_factory->ToPath(file);
++                auto [it, inserted] = source_paths->ids.emplace(
++                    path, static_cast<int32_t>(source_paths->paths.size()));
++                if (inserted) source_paths->paths.push_back(path);
++            }
++        }
++        PAIMON_ASSIGN_OR_RAISE(batch_reader, CreateMergeReader(data_split, data_file_path_factory, source_paths));
++        batch_reader = std::make_unique<CompleteRowKindBatchReader>(std::move(batch_reader), pool_);
++        if (source_paths) {
++            batch_reader = std::make_unique<ObFileUrlReader>(
++                std::move(batch_reader), source_paths->paths, true, pool_);
++        }
++        return batch_reader;
+     }
+     return std::make_unique<CompleteRowKindBatchReader>(std::move(batch_reader), pool_);
+ }
+@@ -234,7 +255,8 @@
+ 
+ Result<std::unique_ptr<BatchReader>> MergeFileSplitRead::CreateMergeReader(
+     const std::shared_ptr<DataSplitImpl>& data_split,
+-    const std::shared_ptr<DataFilePathFactory>& data_file_path_factory) {
++    const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
++    const std::shared_ptr<ObFileUrlSources>& source_paths) {
+     auto dv_factory = DeletionVector::CreateFactory(
+         options_.GetFileSystem(),
+         DeletionVector::CreateDeletionFileMap(data_split->DataFiles(), data_split->DeletionFiles()),
+@@ -248,7 +270,7 @@
+     for (const auto& section : sections) {
+         PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<BatchReader> projection_reader,
+                                CreateReaderForSection(section, data_split->Partition(), dv_factory,
+-                                                      data_file_path_factory));
++                                                      data_file_path_factory, source_paths));
+         batch_readers.push_back(std::move(projection_reader));
+     }
+     auto concat_batch_reader = std::make_unique<ConcatBatchReader>(std::move(batch_readers), pool_);
+@@ -444,7 +466,8 @@
+ Result<std::unique_ptr<BatchReader>> MergeFileSplitRead::CreateReaderForSection(
+     const std::vector<SortedRun>& section, const BinaryRow& partition,
+     DeletionVector::Factory dv_factory,
+-    const std::shared_ptr<DataFilePathFactory>& data_file_path_factory) {
++    const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
++    const std::shared_ptr<ObFileUrlSources>& source_paths) {
+     // with overlap in one section
+     std::shared_ptr<Predicate> predicate;
+     if (section.size() > 1) {
+@@ -455,23 +478,31 @@
+     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<SortMergeReader> sort_merge_reader,
+                            CreateSortMergeReaderForSection(section, partition, dv_factory,
+                                                            predicate, data_file_path_factory,
+-                                                           /*drop_delete=*/!force_keep_delete_));
++                                                           /*drop_delete=*/!force_keep_delete_, source_paths));
++    auto output_schema = raw_read_schema_;
++    auto output_projection = projection_;
++    if (source_paths) {
++        PAIMON_ASSIGN_OR_RAISE_FROM_ARROW(output_schema, output_schema->AddField(
++            output_schema->num_fields(), arrow::field(kObFileUrlField, arrow::int32(), false)));
++        output_projection.push_back(value_schema_->num_fields());
++    }
+     // KeyValueProjectionReader converts KeyValue objects to arrow array according to projection
+     if (!context_->EnableMultiThreadRowToBatch()) {
+-        return KeyValueProjectionReader::Create(std::move(sort_merge_reader), raw_read_schema_,
+-                                                projection_, options_.GetReadBatchSize(), pool_);
++        return KeyValueProjectionReader::Create(std::move(sort_merge_reader), output_schema,
++                                                output_projection, options_.GetReadBatchSize(), pool_);
+     }
+     int32_t thread_number = context_->GetRowToBatchThreadNumber();
+     assert(thread_number > 0);
+     return std::make_unique<AsyncKeyValueProjectionReader>(
+-        std::move(sort_merge_reader), raw_read_schema_, projection_, options_.GetReadBatchSize(),
++        std::move(sort_merge_reader), output_schema, output_projection, options_.GetReadBatchSize(),
+         thread_number, pool_);
+ }
+ 
+ Result<std::unique_ptr<SortMergeReader>> MergeFileSplitRead::CreateSortMergeReaderForSection(
+     const std::vector<SortedRun>& section, const BinaryRow& partition,
+     DeletionVector::Factory dv_factory, const std::shared_ptr<Predicate>& predicate,
+-    const std::shared_ptr<DataFilePathFactory>& data_file_path_factory, bool drop_delete) {
++    const std::shared_ptr<DataFilePathFactory>& data_file_path_factory, bool drop_delete,
++    const std::shared_ptr<ObFileUrlSources>& source_paths) {
+     // with overlap in one section
+     std::vector<std::unique_ptr<KeyValueRecordReader>> record_readers;
+     record_readers.reserve(section.size());
+@@ -479,7 +510,7 @@
+         // no overlap in a run
+         PAIMON_ASSIGN_OR_RAISE(
+             std::unique_ptr<KeyValueRecordReader> run_reader,
+-            CreateReaderForRun(partition, run, dv_factory, predicate, data_file_path_factory));
++            CreateReaderForRun(partition, run, dv_factory, predicate, data_file_path_factory, source_paths));
+         record_readers.emplace_back(std::move(run_reader));
+     }
+     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<SortMergeReader> sort_merge_reader,
+@@ -493,23 +524,31 @@
+ Result<std::unique_ptr<KeyValueRecordReader>> MergeFileSplitRead::CreateReaderForRun(
+     const BinaryRow& partition, const SortedRun& sorted_run, DeletionVector::Factory dv_factory,
+     const std::shared_ptr<Predicate>& predicate,
+-    const std::shared_ptr<DataFilePathFactory>& data_file_path_factory) const {
++    const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
++    const std::shared_ptr<ObFileUrlSources>& source_paths) const {
+     // no overlap in a run
+     const auto& data_files = sorted_run.Files();
++    std::vector<std::string> selected_paths;
+     PAIMON_ASSIGN_OR_RAISE(
+         std::vector<std::unique_ptr<FileBatchReader>> raw_file_readers,
+         CreateRawFileReaders(partition, data_files, read_schema_, predicate, dv_factory,
+                              /*row_ranges=*/{}, data_file_path_factory,
+-                             /*extra_format_options=*/{}));
++                             /*extra_format_options=*/{}, source_paths ? &selected_paths : nullptr));
+ 
+     assert(data_files.size() == raw_file_readers.size());
+     // KeyValueDataFileRecordReader converts arrow array from format reader to KeyValue objects
+     std::vector<std::unique_ptr<KeyValueRecordReader>> file_record_readers;
+     file_record_readers.reserve(data_files.size());
+     for (size_t i = 0; i < data_files.size(); i++) {
++        int32_t source_id = -1;
++        if (source_paths) {
++            auto it = source_paths->ids.find(selected_paths[i]);
++            if (it == source_paths->ids.end()) return Status::Invalid("source path missing from split");
++            source_id = it->second;
++        }
+         file_record_readers.push_back(std::make_unique<KeyValueDataFileRecordReader>(
+             std::move(raw_file_readers[i]), key_schema_, value_schema_, data_files[i]->level,
+-            pool_));
++            pool_, source_id));
+     }
+     return std::make_unique<ConcatKeyValueRecordReader>(std::move(file_record_readers));
+ }
+--- a/src/paimon/core/operation/merge_file_split_read.h
++++ b/src/paimon/core/operation/merge_file_split_read.h
+@@ -76,6 +76,9 @@
+ /// ->FieldMappingReader->(ApplyDeletionVectorBatchReader)->(ShreddingFileReader)
+ /// ->(MapSharedShreddingFileReader)
+ /// ->(DelegatingPrefetchReader)->(PrefetchFileBatchReader)->FormatReader
++// Constructed only for requested source attribution; paths retain stable IDs.
++struct ObFileUrlSources;
++
+ class MergeFileSplitRead : public AbstractSplitRead {
+  public:
+     static Result<std::unique_ptr<MergeFileSplitRead>> Create(
+@@ -102,7 +105,8 @@
+     Result<std::unique_ptr<SortMergeReader>> CreateSortMergeReaderForSection(
+         const std::vector<SortedRun>& section, const BinaryRow& partition,
+         DeletionVector::Factory dv_factory, const std::shared_ptr<Predicate>& predicate,
+-        const std::shared_ptr<DataFilePathFactory>& data_file_path_factory, bool drop_delete);
++        const std::shared_ptr<DataFilePathFactory>& data_file_path_factory, bool drop_delete,
++        const std::shared_ptr<ObFileUrlSources>& source_paths = nullptr);
+ 
+     std::shared_ptr<FileStorePathFactory> GetPathFactory() const {
+         return path_factory_;
+@@ -123,7 +127,8 @@
+  private:
+     Result<std::unique_ptr<BatchReader>> CreateMergeReader(
+         const std::shared_ptr<DataSplitImpl>& data_split,
+-        const std::shared_ptr<DataFilePathFactory>& data_file_path_factory);
++        const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
++        const std::shared_ptr<ObFileUrlSources>& source_paths);
+ 
+     Result<std::unique_ptr<BatchReader>> CreateNoMergeReader(
+         const std::shared_ptr<DataSplitImpl>& data_split, bool only_filter_key,
+@@ -132,12 +137,14 @@
+     Result<std::unique_ptr<BatchReader>> CreateReaderForSection(
+         const std::vector<SortedRun>& section, const BinaryRow& partition,
+         DeletionVector::Factory dv_factory,
+-        const std::shared_ptr<DataFilePathFactory>& data_file_path_factory);
++        const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
++        const std::shared_ptr<ObFileUrlSources>& source_paths);
+ 
+     Result<std::unique_ptr<KeyValueRecordReader>> CreateReaderForRun(
+         const BinaryRow& partition, const SortedRun& sorted_run, DeletionVector::Factory dv_factory,
+         const std::shared_ptr<Predicate>& predicate,
+-        const std::shared_ptr<DataFilePathFactory>& data_file_path_factory) const;
++        const std::shared_ptr<DataFilePathFactory>& data_file_path_factory,
++        const std::shared_ptr<ObFileUrlSources>& source_paths) const;
+ 
+     Result<std::unique_ptr<SortMergeReader>> CreateSortMergeReader(
+         std::vector<std::unique_ptr<KeyValueRecordReader>>&& record_readers);
+--- a/src/paimon/core/operation/raw_file_split_read.cpp
++++ b/src/paimon/core/operation/raw_file_split_read.cpp
+@@ -35,6 +35,7 @@
+ #include "paimon/core/io/data_file_meta.h"
+ #include "paimon/core/io/file_index_evaluator.h"
+ #include "paimon/core/operation/internal_read_context.h"
++#include "paimon/ob_plugin/ob_file_url_reader.h"
+ #include "paimon/core/schema/schema_manager.h"
+ #include "paimon/core/schema/table_schema.h"
+ #include "paimon/core/table/source/data_split_impl.h"
+@@ -80,15 +81,33 @@
+     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<DataFilePathFactory> data_file_path_factory,
+                            path_factory_->CreateDataFilePathFactory(partition, bucket));
+ 
++    const bool with_url = ObFileUrlRequested(options_.ToMap());
++    std::vector<std::string> paths;
+     PAIMON_ASSIGN_OR_RAISE(
+         std::vector<std::unique_ptr<FileBatchReader>> raw_file_readers,
+         CreateRawFileReaders(partition, data_files, raw_read_schema_, predicate, dv_factory,
+                              /*row_ranges=*/{}, data_file_path_factory,
+-                             /*extra_format_options=*/{}));
+-
+-    auto raw_readers =
+-        ObjectUtils::MoveVector<std::unique_ptr<BatchReader>>(std::move(raw_file_readers));
+-    auto concat_batch_reader = std::make_unique<ConcatBatchReader>(std::move(raw_readers), pool_);
++                             /*extra_format_options=*/{}, with_url ? &paths : nullptr));
++
++    std::vector<std::unique_ptr<BatchReader>> raw_readers;
++    if (with_url) {
++        for (size_t i = 0; i < raw_file_readers.size(); ++i) {
++            // Apply the original predicate to the original field order. Adding
++            // _VALUE_KIND before this filter shifts its field indices.
++            PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<BatchReader> filtered,
++                ApplyPredicateFilterIfNeeded(std::move(raw_file_readers[i]), predicate));
++            raw_readers.push_back(std::make_unique<ObFileUrlReader>(
++                std::make_unique<CompleteRowKindBatchReader>(std::move(filtered), pool_),
++                std::vector<std::string>{paths[i]}, false, pool_));
++        }
++    } else {
++        raw_readers = ObjectUtils::MoveVector<std::unique_ptr<BatchReader>>(std::move(raw_file_readers));
++    }
++    std::unique_ptr<BatchReader> concat_batch_reader =
++        std::make_unique<ConcatBatchReader>(std::move(raw_readers), pool_);
++    if (with_url) {
++        return concat_batch_reader;
++    }
+     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<BatchReader> batch_reader,
+                            ApplyPredicateFilterIfNeeded(std::move(concat_batch_reader), predicate));
+     return std::make_unique<CompleteRowKindBatchReader>(std::move(batch_reader), pool_);
+--- a/src/paimon/core/table/source/append_only_table_read.cpp
++++ b/src/paimon/core/table/source/append_only_table_read.cpp
+@@ -24,6 +24,7 @@
+ #include "paimon/core/core_options.h"
+ #include "paimon/core/operation/data_evolution_split_read.h"
+ #include "paimon/core/operation/internal_read_context.h"
++#include "paimon/ob_plugin/ob_file_url_reader.h"
+ #include "paimon/core/operation/raw_file_split_read.h"
+ #include "paimon/core/table/source/append_count_reader.h"
+ #include "paimon/status.h"
+@@ -52,6 +53,9 @@
+ 
+ Result<std::unique_ptr<BatchReader>> AppendOnlyTableRead::CreateReader(
+     const std::shared_ptr<Split>& split) {
++    if (ObFileUrlRequested(context_->GetCoreOptions().ToMap())) {
++        return Status::NotImplemented("OB file URL is unsupported in SDK append-only reader");
++    }
+     for (const auto& read : split_reads_) {
+         PAIMON_ASSIGN_OR_RAISE(bool matched, read->Match(split, /*force_keep_delete=*/false));
+         if (matched) {
+--- a/src/paimon/core/table/source/key_value_table_read.cpp
++++ b/src/paimon/core/table/source/key_value_table_read.cpp
+@@ -22,6 +22,9 @@
+ #include <utility>
+ 
+ #include "paimon/core/operation/merge_file_split_read.h"
++#include "paimon/ob_plugin/ob_file_url_reader.h"
++#include "paimon/core/operation/internal_read_context.h"
++#include "paimon/core/options/merge_engine.h"
+ #include "paimon/core/operation/raw_file_split_read.h"
+ #include "paimon/core/table/source/data_split_impl.h"
+ #include "paimon/core/table/source/pk_count_reader.h"
+@@ -49,6 +52,15 @@
+     const std::shared_ptr<FileStorePathFactory>& path_factory,
+     const std::shared_ptr<InternalReadContext>& context,
+     const std::shared_ptr<MemoryPool>& memory_pool, const std::shared_ptr<Executor>& executor) {
++    if (ObFileUrlRequested(context->GetCoreOptions().ToMap())) {
++        const auto merge_engine = context->GetCoreOptions().GetMergeEngine();
++        if (merge_engine != MergeEngine::DEDUPLICATE && merge_engine != MergeEngine::FIRST_ROW) {
++            return Status::NotImplemented("OB file URL requires deduplicate or first-row merge engine");
++        }
++        for (const auto& field : context->GetTableSchema()->FieldNames()) {
++            if (field == kObFileUrlField) return Status::Invalid("reserved OB source field collision");
++        }
++    }
+     auto raw_file_split_read =
+         std::make_unique<RawFileSplitRead>(path_factory, context, memory_pool, executor);
+     std::vector<std::unique_ptr<SplitRead>> split_reads;
