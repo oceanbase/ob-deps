@@ -89,6 +89,7 @@ struct ObExtTableReaderWorkerState
   std::vector<int32_t> field_ids_;   // read projection; empty -> read all columns
   bool file_url_only_ = false;       // explicit empty business projection with URL requested
   int64_t schema_id_ = -1;           // pinned read schema; -1 -> latest
+  int32_t batch_size_hint_ = 0;      // host preferred read.batch-size; 0 -> unset (use SDK default)
 };
 
 /// Scan scope: the read pipeline built from worker constants + this scan's
@@ -132,6 +133,8 @@ constexpr const char* kCatalogHms = "hms";
 // protocol constants — the protocol JSON must not specialize format concepts.
 constexpr const char* kCatalogCtxSchemaId = "schema_id";
 constexpr const char* kCatalogCtxSnapshotId = "snapshot_id";
+constexpr const char* kParquetReadExecutorThreadCount = "parquet.read.executor.thread-count";
+constexpr int32_t kMinDefaultReadBatchSize = 1024;
 
 bool str_iequals(const char* a, const char* b)
 {
@@ -349,11 +352,12 @@ int parse_options_json(const char* options_json, std::map<std::string, std::stri
 
 int parse_field_ids_projection(const char* projection_json, std::vector<int32_t>& field_ids,
                                bool& include_file_url, bool& file_url_only,
-                               const ObExtTableHostApi* host)
+                               int32_t& batch_size_hint, const ObExtTableHostApi* host)
 {
   field_ids.clear();
   include_file_url = false;
   file_url_only = false;
+  batch_size_hint = 0;
   if (is_empty_json(projection_json)) {
     return OB_EXT_SUCCESS;
   }
@@ -367,6 +371,14 @@ int parse_field_ids_projection(const char* projection_json, std::vector<int32_t>
   if (url_it != doc.MemberEnd()) {
     if (!url_it->value.IsBool()) return OB_EXT_INVALID_ARGUMENT;
     include_file_url = url_it->value.GetBool();
+  }
+  auto batch_it = doc.FindMember(OB_EXT_K_BATCH_SIZE);
+  if (batch_it != doc.MemberEnd()) {
+    if (!batch_it->value.IsInt() || batch_it->value.GetInt() <= 0) {
+      OBEXT_LOG_WARN(host, "parse_field_ids_projection: batch_size must be a positive int32");
+      return OB_EXT_INVALID_ARGUMENT;
+    }
+    batch_size_hint = batch_it->value.GetInt();
   }
   auto it = doc.FindMember(OB_EXT_K_FIELD_IDS);
   if (it == doc.MemberEnd() || it->value.IsNull()) {
@@ -1742,6 +1754,40 @@ int create_scan_plan(paimon::ScanContextBuilder& builder, const ObExtTableHostAp
   return ret;
 }
 
+paimon::Result<std::string> serialize_schema_with_read_defaults(
+    const paimon::TableSchema& schema, int32_t batch_size_hint)
+{
+  // Defaults belong to the primary schema, not context options (which override
+  // table options and leak into scan.fallback-branch).
+  rapidjson::Document doc;
+  auto& alloc = doc.GetAllocator();
+  rapidjson::Value obj;
+  try {
+    obj = schema.ToJson(&alloc);
+  } catch (const std::invalid_argument& e) {
+    return paimon::Status::Invalid("json serialize failed: ", e.what());
+  } catch (...) {
+    return paimon::Status::Invalid("json serialize failed, unknown error");
+  }
+  auto& opts = obj["options"];
+  if (!opts.HasMember(kParquetReadExecutorThreadCount)) {
+    opts.AddMember(rapidjson::StringRef(kParquetReadExecutorThreadCount),
+                   rapidjson::StringRef("0"), alloc);
+  }
+  if (batch_size_hint > kMinDefaultReadBatchSize
+      && !opts.HasMember(paimon::Options::READ_BATCH_SIZE)) {
+    const std::string batch = std::to_string(batch_size_hint);
+    opts.AddMember(rapidjson::StringRef(paimon::Options::READ_BATCH_SIZE),
+                   rapidjson::Value(batch.c_str(), alloc), alloc);
+  }
+  rapidjson::StringBuffer buf;
+  rapidjson::Writer<rapidjson::StringBuffer> writer(buf);
+  if (!obj.Accept(writer)) {
+    return paimon::Status::Invalid("serialize failed");
+  }
+  return std::string(buf.GetString(), buf.GetSize());
+}
+
 int apply_reader_predicate(paimon::ReadContextBuilder& builder,
                            const ObExtTableReaderWorkerState* worker,
                            const std::vector<int32_t>& read_field_ids,
@@ -1806,6 +1852,20 @@ int build_table_read(const ObExtTableReaderWorkerState* worker,
       pinned_schema = std::move(schema_ret).value();
     }
   }
+  std::shared_ptr<paimon::TableSchema> read_schema = pinned_schema;
+  const auto br_it = worker->options_.find(paimon::Options::BRANCH);
+  if (OB_EXT_SUCC(ret) && read_schema == nullptr && !worker->file_url_only_
+      && paimon::BranchManager::NormalizeBranch(br_it != worker->options_.end() ? br_it->second : "")
+             == paimon::BranchManager::DEFAULT_MAIN_BRANCH) {
+    paimon::SchemaManager sm(worker->file_system_, worker->table_uri_,
+                             paimon::BranchManager::DEFAULT_MAIN_BRANCH);
+    auto schema_ret = sm.Latest();
+    if (!schema_ret.ok()) {
+      ret = OBEXT_FAIL_STATUS(schema_ret.status(), host, "reader_open_scan: Latest schema");
+    } else if (schema_ret.value().has_value()) {
+      read_schema = schema_ret.value().value();
+    }
+  }
 
   paimon::ReadContextBuilder builder(worker->table_uri_);
   std::vector<int32_t> read_field_ids = worker->field_ids_;
@@ -1814,8 +1874,8 @@ int build_table_read(const ObExtTableReaderWorkerState* worker,
         .WithMemoryPool(worker->pool_)
         .WithExecutor(worker->executor_)
         .WithFileSystem(worker->file_system_);
-    if (pinned_schema != nullptr) {
-      auto js_ret = pinned_schema->GetJsonSchema();
+    if (read_schema != nullptr) {
+      auto js_ret = serialize_schema_with_read_defaults(*read_schema, worker->batch_size_hint_);
       if (!js_ret.ok()) {
         ret = OBEXT_FAIL_STATUS(js_ret.status(), host, "reader_open_scan: GetJsonSchema");
       } else {
@@ -1843,7 +1903,7 @@ int build_table_read(const ObExtTableReaderWorkerState* worker,
       builder.SetReadFieldIds(read_field_ids);
     }
     if (OB_EXT_SUCC(ret)) {
-      ret = apply_reader_predicate(builder, worker, read_field_ids, predicate_json, pinned_schema, host);
+      ret = apply_reader_predicate(builder, worker, read_field_ids, predicate_json, read_schema, host);
     }
   }
   if (OB_EXT_SUCC(ret)) {
@@ -2177,7 +2237,7 @@ static int obext_reader_create(
         } else if (OB_EXT_SUCCESS
                    != (ret = parse_field_ids_projection(
                            read_projection_json, worker->field_ids_, include_file_url,
-                           worker->file_url_only_, host))) {
+                           worker->file_url_only_, worker->batch_size_hint_, host))) {
           OBEXT_LOG_WARN(host, "reader_create: parse read_projection failed, ret=%d", ret);
         }
       }

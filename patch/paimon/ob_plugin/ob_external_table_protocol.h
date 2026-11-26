@@ -110,6 +110,7 @@ static const char *const OB_EXT_K_OFFSET = "offset";
 static const char *const OB_EXT_K_CARDINALITY = "cardinality";
 // read_projection (OB->plugin): {"field_ids":[..]} (null/absent -> read all).
 static const char *const OB_EXT_K_FIELD_IDS   = "field_ids";
+static const char *const OB_EXT_K_BATCH_SIZE = "batch_size"; // optional positive int32
 // Opt-in exact source file URL per emitted row; appended as a dictionary column.
 static const char *const OB_EXT_K_FILE_URL = "include_file_url";
 static const char *const OB_EXT_FILE_URL_FIELD = "__ob_ext_file_url";
