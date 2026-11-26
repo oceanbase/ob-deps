@@ -5,7 +5,7 @@ source "$CUR_DIR/abi-env.sh"
 ROOT_DIR=$CUR_DIR/..
 PROJECT_DIR=${1:-"$ROOT_DIR"}
 PROJECT_NAME=${2:-"devdeps-libstemmer"}
-VERSION=${3:-"3.0.1"}
+VERSION=${3:-"3.2.0"}
 RELEASE=${4:-"1"}
 
 # Configure custom source file directory
