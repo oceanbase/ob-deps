@@ -608,8 +608,11 @@ TEST_P(NativePlanEligibilityTest, RoutesEachOriginalSplitIndependently)
 {
   const std::string scenario = GetParam();
   std::map<std::string, std::string> options;
-  if (scenario == "dv") {
+  if (scenario == "dv" || scenario == "dv_bitmap64") {
     options["deletion-vectors.enabled"] = "true";
+    if (scenario == "dv_bitmap64") {
+      options["deletion-vectors.bitmap64"] = "true";
+    }
   } else if (scenario == "data_evolution") {
     options["data-evolution.enabled"] = "true";
   }
@@ -682,16 +685,22 @@ TEST_P(NativePlanEligibilityTest, RoutesEachOriginalSplitIndependently)
       EXPECT_EQ(-1, task[OB_EXT_K_ROW_COUNT].GetInt64());
     }
     const bool table_fallback =
-        scenario == "force_sdk" || scenario == "dv" || scenario == "data_evolution";
+        scenario == "force_sdk" || scenario == "dv_bitmap64" || scenario == "data_evolution";
     const bool native = !table_fallback
-        && (i == 0 || scenario == "all_raw" || scenario == "pk" || scenario == "mixed_format");
-    EXPECT_EQ(native, task.HasMember(OB_EXT_K_OB_FILE_SCAN));
+        && (i == 0 || scenario == "all_raw" || scenario == "pk" || scenario == "mixed_format"
+            || scenario == "dv");
+    ASSERT_EQ(native, task.HasMember(OB_EXT_K_OB_FILE_SCAN));
+    if (scenario == "dv") {
+      // DV is enabled on the table, but neither split has a deletion file.
+      EXPECT_EQ(1, task[OB_EXT_K_OB_FILE_SCAN][OB_EXT_K_OB_FILE_SCAN_VERSION].GetInt());
+    }
   }
 }
 
 INSTANTIATE_TEST_SUITE_P(Native, NativePlanEligibilityTest, ::testing::Values(
-    "all_raw", "force_sdk", "pk", "dv", "data_evolution", "non_raw", "indexed", "schema_mismatch",
-    "delete_rows", "unknown_rows", "unknown_size", "unsupported_format", "mixed_format"));
+    "all_raw", "force_sdk", "pk", "dv", "dv_bitmap64", "data_evolution", "non_raw", "indexed",
+    "schema_mismatch", "delete_rows", "unknown_rows", "unknown_size", "unsupported_format",
+    "mixed_format"));
 
 TEST(ObExtScanTaskProducerTest, ValidatesDataAndIndexedSplitFileBytes)
 {
@@ -757,8 +766,8 @@ class PrimaryKeyQualificationTest : public ::testing::TestWithParam<const char *
 TEST_P(PrimaryKeyQualificationTest, IsAtomicPerSplit)
 {
   for (const std::string scenario : {"valid", "valid_orc", "mixed_orc", "unknown_delete",
-                                    "delete_rows", "streaming", "schema", "non_raw",
-                                    "native_dv", "native_orc_dv", "bitmap64_dv"}) {
+                                     "delete_rows", "streaming", "schema", "non_raw",
+                                     "native_dv", "native_orc_dv", "bitmap64_dv"}) {
     SCOPED_TRACE(scenario);
     auto schema_result = paimon::TableSchema::Create(
         0, arrow::schema({arrow::field("id", arrow::int64())}), {}, {"id"},
@@ -799,7 +808,8 @@ TEST_P(PrimaryKeyQualificationTest, IsAtomicPerSplit)
           paimon::BinaryRow::EmptyRow(), i, "/fixture/bucket-" + std::to_string(i),
           std::move(files));
       if (i == 1 && has_dv_files) {
-        builder.WithDataDeletionFiles({std::nullopt, paimon::DeletionFile("file:/fixture/index", 1, 22, 1)});
+        builder.WithDataDeletionFiles(
+            {std::nullopt, paimon::DeletionFile("file:/fixture/index", 1, 22, 1)});
       }
       // Model the SDK decision; this tests plugin qualification, not SDK planning.
       auto split = builder.RawConvertible(!(i == 1 && scenario == "non_raw"))

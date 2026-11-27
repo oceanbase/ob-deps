@@ -65,6 +65,7 @@ struct ObFileScanDescriptor
 {
   std::string file_format;
   std::vector<ObFileScanEntry> files;
+  bool has_dv = false;
 };
 
 const char kBase64Alphabet[] =
@@ -224,7 +225,6 @@ std::string NormalizeFileUri(std::string path)
 bool BuildObFileScanDescriptor(
     const std::shared_ptr<paimon::Split> &split,
     const paimon::TableSchema &schema,
-    bool allow_dv,
     ObFileScanDescriptor &descriptor,
     const char *&fallback_reason)
 {
@@ -303,18 +303,19 @@ bool BuildObFileScanDescriptor(
     const int64_t creation_time = file_meta.creation_time.GetMillisecond();
     auto dv = deletions.empty() ? std::nullopt : deletions[i];
     if (dv) {
-      if (!allow_dv
-          || (descriptor.file_format != "parquet" && descriptor.file_format != "orc")) {
+      if (descriptor.file_format != "parquet" && descriptor.file_format != "orc") {
         fallback_reason = "unsupported_deletion_vector";
         return false;
       }
       if (dv->path.empty() || dv->offset < 0 || dv->length <= 4 || dv->length > INT32_MAX
           || dv->offset > INT64_MAX - dv->length - 8
-          || (dv->cardinality && (*dv->cardinality < 0 || *dv->cardinality > file_meta.row_count))) {
+          || (dv->cardinality
+              && (*dv->cardinality < 0 || *dv->cardinality > file_meta.row_count))) {
         fallback_reason = "invalid_deletion_vector";
         return false;
       }
       dv->path = NormalizeFileUri(dv->path);
+      descriptor.has_dv = true;
     }
     descriptor.files.push_back({NormalizeFileUri(file_meta.file_path), file_meta.file_size,
                                 file_meta.row_count, creation_time > 0 ? creation_time : 0,
@@ -384,9 +385,12 @@ void AppendObFileScanDescriptors(
                                                      : "nonraw";
     ObFileScanDescriptor descriptor;
     const char *reason = table_reason;
-    const bool native =
-        reason == nullptr &&
-        BuildObFileScanDescriptor(split, schema, allow_dv, descriptor, reason);
+    bool native = reason == nullptr
+        && BuildObFileScanDescriptor(split, schema, descriptor, reason);
+    if (native && descriptor.has_dv && !allow_dv) {
+      native = false;
+      reason = "unsupported_deletion_vector";
+    }
     OBEXT_LOG_TRACE(
         host,
         "plugin split plan: schema_id=%ld "
@@ -402,7 +406,8 @@ void AppendObFileScanDescriptors(
       continue;
     }
     rapidjson::Value ob_file_scan(rapidjson::kObjectType);
-    bool has_dv = false;
+    ob_file_scan.AddMember(
+        rapidjson::StringRef(OB_EXT_K_OB_FILE_SCAN_VERSION), descriptor.has_dv ? 2 : 1, allocator);
     ob_file_scan.AddMember(
         rapidjson::StringRef(OB_EXT_K_OB_FILE_SCAN_FORMAT),
         rapidjson::Value(
@@ -434,7 +439,10 @@ void AppendObFileScanDescriptors(
         rapidjson::Value ref(rapidjson::kObjectType);
         ref.AddMember(
             rapidjson::StringRef(OB_EXT_K_OB_FILE_SCAN_PATH),
-            rapidjson::Value(dv.path.c_str(), static_cast<rapidjson::SizeType>(dv.path.size()), allocator),
+            rapidjson::Value(
+                dv.path.c_str(),
+                static_cast<rapidjson::SizeType>(dv.path.size()),
+                allocator),
             allocator);
         ref.AddMember(rapidjson::StringRef(OB_EXT_K_OFFSET), dv.offset, allocator);
         ref.AddMember(rapidjson::StringRef(OB_EXT_K_LENGTH), dv.length, allocator);
@@ -442,12 +450,9 @@ void AppendObFileScanDescriptors(
           ref.AddMember(rapidjson::StringRef(OB_EXT_K_CARDINALITY), *dv.cardinality, allocator);
         }
         file_value.AddMember(rapidjson::StringRef(OB_EXT_K_PAIMON_DV), ref, allocator);
-        has_dv = true;
       }
       files.PushBack(file_value, allocator);
     }
-    ob_file_scan.AddMember(
-        rapidjson::StringRef(OB_EXT_K_OB_FILE_SCAN_VERSION), has_dv ? 2 : 1, allocator);
     ob_file_scan.AddMember(rapidjson::StringRef(OB_EXT_K_FILES), files, allocator);
     tasks[static_cast<rapidjson::SizeType>(i)].AddMember(
         rapidjson::StringRef(OB_EXT_K_OB_FILE_SCAN),
