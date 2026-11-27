@@ -52,6 +52,7 @@ struct ObFileScanEntry
   // file-level optimizer tasks. -1 means not populated or validated.
   int64_t row_count_ = -1;
   int64_t cache_version = 0;
+  std::optional<paimon::DeletionFile> deletion_file;
 };
 
 struct PartitionValue
@@ -212,9 +213,18 @@ void AppendPartitionValuesJson(
   task.AddMember(rapidjson::StringRef(OB_EXT_K_PARTITION_VALUES), partition_values, allocator);
 }
 
+std::string NormalizeFileUri(std::string path)
+{
+  if (path.compare(0, 6, "file:/") == 0 && path.compare(0, 7, "file://") != 0) {
+    path.insert(5, "//");
+  }
+  return path;
+}
+
 bool BuildObFileScanDescriptor(
     const std::shared_ptr<paimon::Split> &split,
     const paimon::TableSchema &schema,
+    bool allow_dv,
     ObFileScanDescriptor &descriptor,
     const char *&fallback_reason)
 {
@@ -248,8 +258,14 @@ bool BuildObFileScanDescriptor(
     return false;
   }
 
+  const auto &deletions = impl->DeletionFiles();
+  if (!deletions.empty() && deletions.size() != file_list.size()) {
+    fallback_reason = "invalid_deletion_file_count";
+    return false;
+  }
   descriptor.files.reserve(file_list.size());
-  for (const auto &file_meta : file_list) {
+  for (size_t i = 0; i < file_list.size(); ++i) {
+    const auto &file_meta = file_list[i];
     if (file_meta.file_path.empty() || file_meta.file_size < 0 || file_meta.row_count < 0) {
       fallback_reason = "invalid_file_metadata";
       return false;
@@ -273,10 +289,6 @@ bool BuildObFileScanDescriptor(
       fallback_reason = "unknown_file_format";
       return false;
     }
-    if (!schema.PrimaryKeys().empty() && file_format != "parquet") {
-      fallback_reason = "pk_requires_parquet";
-      return false;
-    }
     if (descriptor.file_format.empty()) {
       descriptor.file_format = std::move(file_format);
     } else if (descriptor.file_format != file_format) {
@@ -289,14 +301,24 @@ bool BuildObFileScanDescriptor(
     // current plan's snapshot id. Missing/non-positive timestamps retain OB's
     // storage-stat path. File paths distinguish files created in the same ms.
     const int64_t creation_time = file_meta.creation_time.GetMillisecond();
-    std::string file_path = file_meta.file_path;
-    if (file_path.compare(0, 6, "file:/") == 0 && file_path.compare(0, 7, "file://") != 0) {
-      // Paimon can emit file:/absolute/path, while OB recognizes file URLs
-      // only when they contain ://. Preserve the path and use an empty authority.
-      file_path.insert(5, "//");
+    auto dv = deletions.empty() ? std::nullopt : deletions[i];
+    if (dv) {
+      if (!allow_dv
+          || (descriptor.file_format != "parquet" && descriptor.file_format != "orc")) {
+        fallback_reason = "unsupported_deletion_vector";
+        return false;
+      }
+      if (dv->path.empty() || dv->offset < 0 || dv->length <= 4 || dv->length > INT32_MAX
+          || dv->offset > INT64_MAX - dv->length - 8
+          || (dv->cardinality && (*dv->cardinality < 0 || *dv->cardinality > file_meta.row_count))) {
+        fallback_reason = "invalid_deletion_vector";
+        return false;
+      }
+      dv->path = NormalizeFileUri(dv->path);
     }
-    descriptor.files.push_back({std::move(file_path), file_meta.file_size, file_meta.row_count,
-                                creation_time > 0 ? creation_time : 0});
+    descriptor.files.push_back({NormalizeFileUri(file_meta.file_path), file_meta.file_size,
+                                file_meta.row_count, creation_time > 0 ? creation_time : 0,
+                                std::move(dv)});
   }
   return true;
 }
@@ -329,14 +351,17 @@ void AppendObFileScanDescriptors(
   for (const auto &[key, value] : option_overrides) {
     effective_options[key] = value;
   }
+  // Paimon C++ SDK does not support bitmap64 deletion vectors yet; fall back to SDK.
+  const bool allow_dv =
+      IsOptionDisabled(effective_options, paimon::Options::DELETION_VECTOR_BITMAP64);
   if (force_sdk) {
     table_reason = "force_sdk_reader";
   } else if (!IsOptionDisabled(effective_options,
                                paimon::Options::DATA_EVOLUTION_ENABLED)) {
     table_reason = "data_evolution_table";
-  } else if (!IsOptionDisabled(effective_options,
-                               paimon::Options::DELETION_VECTORS_ENABLED)) {
-    table_reason = "deletion_vectors_enabled";
+  } else if (!allow_dv && !IsOptionDisabled(effective_options,
+                                            paimon::Options::DELETION_VECTORS_ENABLED)) {
+    table_reason = "deletion_vectors_bitmap64";
   } else if (!schema.PrimaryKeys().empty()) {
     // Native reads by case-insensitive name, skipping PK physical internal
     // columns. Reject ambiguous names instead of silently selecting another
@@ -361,7 +386,7 @@ void AppendObFileScanDescriptors(
     const char *reason = table_reason;
     const bool native =
         reason == nullptr &&
-        BuildObFileScanDescriptor(split, schema, descriptor, reason);
+        BuildObFileScanDescriptor(split, schema, allow_dv, descriptor, reason);
     OBEXT_LOG_TRACE(
         host,
         "plugin split plan: schema_id=%ld "
@@ -377,8 +402,7 @@ void AppendObFileScanDescriptors(
       continue;
     }
     rapidjson::Value ob_file_scan(rapidjson::kObjectType);
-    ob_file_scan.AddMember(
-        rapidjson::StringRef(OB_EXT_K_OB_FILE_SCAN_VERSION), 1, allocator);
+    bool has_dv = false;
     ob_file_scan.AddMember(
         rapidjson::StringRef(OB_EXT_K_OB_FILE_SCAN_FORMAT),
         rapidjson::Value(
@@ -405,8 +429,25 @@ void AppendObFileScanDescriptors(
         file_value.AddMember(
             rapidjson::StringRef(OB_EXT_K_OB_FILE_SCAN_CACHE_VERSION), file.cache_version, allocator);
       }
+      if (file.deletion_file) {
+        const auto &dv = *file.deletion_file;
+        rapidjson::Value ref(rapidjson::kObjectType);
+        ref.AddMember(
+            rapidjson::StringRef(OB_EXT_K_OB_FILE_SCAN_PATH),
+            rapidjson::Value(dv.path.c_str(), static_cast<rapidjson::SizeType>(dv.path.size()), allocator),
+            allocator);
+        ref.AddMember(rapidjson::StringRef(OB_EXT_K_OFFSET), dv.offset, allocator);
+        ref.AddMember(rapidjson::StringRef(OB_EXT_K_LENGTH), dv.length, allocator);
+        if (dv.cardinality) {
+          ref.AddMember(rapidjson::StringRef(OB_EXT_K_CARDINALITY), *dv.cardinality, allocator);
+        }
+        file_value.AddMember(rapidjson::StringRef(OB_EXT_K_PAIMON_DV), ref, allocator);
+        has_dv = true;
+      }
       files.PushBack(file_value, allocator);
     }
+    ob_file_scan.AddMember(
+        rapidjson::StringRef(OB_EXT_K_OB_FILE_SCAN_VERSION), has_dv ? 2 : 1, allocator);
     ob_file_scan.AddMember(rapidjson::StringRef(OB_EXT_K_FILES), files, allocator);
     tasks[static_cast<rapidjson::SizeType>(i)].AddMember(
         rapidjson::StringRef(OB_EXT_K_OB_FILE_SCAN),

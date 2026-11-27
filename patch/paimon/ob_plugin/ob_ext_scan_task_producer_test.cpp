@@ -756,20 +756,28 @@ class PrimaryKeyQualificationTest : public ::testing::TestWithParam<const char *
 
 TEST_P(PrimaryKeyQualificationTest, IsAtomicPerSplit)
 {
-  for (const std::string scenario : {"valid", "unknown_delete", "delete_rows", "streaming",
-                                    "orc", "schema", "non_raw", "dv"}) {
+  for (const std::string scenario : {"valid", "valid_orc", "mixed_orc", "unknown_delete",
+                                    "delete_rows", "streaming", "schema", "non_raw",
+                                    "native_dv", "native_orc_dv", "bitmap64_dv"}) {
     SCOPED_TRACE(scenario);
     auto schema_result = paimon::TableSchema::Create(
         0, arrow::schema({arrow::field("id", arrow::int64())}), {}, {"id"},
         {{"merge-engine", GetParam()}});
     ASSERT_TRUE(schema_result.ok());
     std::shared_ptr<paimon::TableSchema> schema(std::move(schema_result).value());
+    const bool orc_split = scenario == "valid_orc" || scenario == "native_orc_dv";
+    const bool has_dv_files =
+        scenario == "native_dv" || scenario == "native_orc_dv" || scenario == "bitmap64_dv";
     std::vector<std::shared_ptr<paimon::Split>> splits;
     for (int i = 0; i < 2; ++i) {
       std::vector<std::shared_ptr<paimon::DataFileMeta>> files;
       for (int f = 0; f < 2; ++f) {
+        const char *file_name = "a.parquet";
+        if (i == 1 && (orc_split || (f == 1 && scenario == "mixed_orc"))) {
+          file_name = "b.orc";
+        }
         auto file = paimon::DataFileMeta::ForAppend(
-            i == 1 && f == 1 && scenario == "orc" ? "b.orc" : "a.parquet",
+            file_name,
             10, 3, paimon::SimpleStats::EmptyStats(), 0, 0, 0,
             paimon::FileSource::Append(), std::nullopt, std::nullopt, std::nullopt, std::nullopt);
         ASSERT_TRUE(file.ok());
@@ -790,6 +798,9 @@ TEST_P(PrimaryKeyQualificationTest, IsAtomicPerSplit)
       paimon::DataSplitImpl::Builder builder(
           paimon::BinaryRow::EmptyRow(), i, "/fixture/bucket-" + std::to_string(i),
           std::move(files));
+      if (i == 1 && has_dv_files) {
+        builder.WithDataDeletionFiles({std::nullopt, paimon::DeletionFile("file:/fixture/index", 1, 22, 1)});
+      }
       // Model the SDK decision; this tests plugin qualification, not SDK planning.
       auto split = builder.RawConvertible(!(i == 1 && scenario == "non_raw"))
           .IsStreaming(i == 1 && scenario == "streaming").Build();
@@ -797,7 +808,13 @@ TEST_P(PrimaryKeyQualificationTest, IsAtomicPerSplit)
       splits.push_back(split.value());
     }
     std::map<std::string, std::string> options;
-    if (scenario == "dv") options["deletion-vectors.enabled"] = "true";
+    const bool native_dv = scenario == "native_dv" || scenario == "native_orc_dv";
+    if (has_dv_files) {
+      options["deletion-vectors.enabled"] = "true";
+    }
+    if (scenario == "bitmap64_dv") {
+      options["deletion-vectors.bitmap64"] = "true";
+    }
     auto plan = std::make_shared<paimon::PlanImpl>(std::optional<int64_t>(3), splits);
     ObExtTableHostApi host = {};
     std::string json;
@@ -808,8 +825,26 @@ TEST_P(PrimaryKeyQualificationTest, IsAtomicPerSplit)
     ASSERT_FALSE(result.HasParseError());
     const auto &tasks = result[OB_EXT_K_TASKS];
     ASSERT_EQ(2U, tasks.Size());
-    EXPECT_EQ(scenario != "dv", tasks[0].HasMember(OB_EXT_K_OB_FILE_SCAN)) << scenario;
-    EXPECT_EQ(scenario == "valid", tasks[1].HasMember(OB_EXT_K_OB_FILE_SCAN)) << scenario;
+    const bool expect_split0_native = scenario != "bitmap64_dv";
+    const bool expect_split1_native =
+        scenario == "valid" || scenario == "valid_orc" || native_dv;
+    EXPECT_EQ(expect_split0_native, tasks[0].HasMember(OB_EXT_K_OB_FILE_SCAN)) << scenario;
+    ASSERT_EQ(expect_split1_native, tasks[1].HasMember(OB_EXT_K_OB_FILE_SCAN)) << scenario;
+    if (expect_split1_native) {
+      const auto &scan = tasks[1][OB_EXT_K_OB_FILE_SCAN];
+      EXPECT_STREQ(orc_split ? "orc" : "parquet", scan[OB_EXT_K_OB_FILE_SCAN_FORMAT].GetString());
+      EXPECT_EQ(native_dv ? 2 : 1, scan[OB_EXT_K_OB_FILE_SCAN_VERSION].GetInt());
+      if (native_dv) {
+        const auto &files = scan[OB_EXT_K_FILES];
+        EXPECT_FALSE(files[0].HasMember(OB_EXT_K_PAIMON_DV));
+        ASSERT_TRUE(files[1].HasMember(OB_EXT_K_PAIMON_DV));
+        const auto &dv = files[1][OB_EXT_K_PAIMON_DV];
+        EXPECT_STREQ("file:///fixture/index", dv[OB_EXT_K_OB_FILE_SCAN_PATH].GetString());
+        EXPECT_EQ(1, dv[OB_EXT_K_OFFSET].GetInt64());
+        EXPECT_EQ(22, dv[OB_EXT_K_LENGTH].GetInt64());
+        EXPECT_EQ(1, dv[OB_EXT_K_CARDINALITY].GetInt64());
+      }
+    }
     EXPECT_GT(tasks[1][OB_EXT_K_PLUGIN_SPLIT].GetStringLength(), 0U);
   }
 }
