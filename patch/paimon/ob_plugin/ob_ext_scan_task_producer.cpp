@@ -345,6 +345,7 @@ void AppendObFileScanDescriptors(
     rapidjson::Value &tasks,
     rapidjson::Document::AllocatorType &allocator,
     bool force_sdk,
+    bool block_sample,
     const ObExtTableHostApi *host)
 {
   const char *table_reason = nullptr;
@@ -352,17 +353,22 @@ void AppendObFileScanDescriptors(
   for (const auto &[key, value] : option_overrides) {
     effective_options[key] = value;
   }
-  // Paimon C++ SDK does not support bitmap64 deletion vectors yet; fall back to SDK.
-  const bool allow_dv =
+  const bool dv_enabled =
+      !IsOptionDisabled(effective_options, paimon::Options::DELETION_VECTORS_ENABLED);
+  const bool bitmap64_disabled =
       IsOptionDisabled(effective_options, paimon::Options::DELETION_VECTOR_BITMAP64);
+  // Paimon C++ SDK does not support bitmap64 deletion vectors yet; fall back to SDK.
+  // Block sampling reads selected pages in a different row coordinate system; keep
+  // DV-enabled tables on the baseline SDK path during block sampling.
+  const bool allow_dv = !block_sample && bitmap64_disabled;
   if (force_sdk) {
     table_reason = "force_sdk_reader";
   } else if (!IsOptionDisabled(effective_options,
                                paimon::Options::DATA_EVOLUTION_ENABLED)) {
     table_reason = "data_evolution_table";
-  } else if (!allow_dv && !IsOptionDisabled(effective_options,
-                                            paimon::Options::DELETION_VECTORS_ENABLED)) {
-    table_reason = "deletion_vectors_bitmap64";
+  } else if (!allow_dv && dv_enabled) {
+    table_reason =
+        !bitmap64_disabled ? "deletion_vectors_bitmap64" : "block_sample_deletion_vectors";
   } else if (!schema.PrimaryKeys().empty()) {
     // Native reads by case-insensitive name, skipping PK physical internal
     // columns. Reject ambiguous names instead of silently selecting another
@@ -471,7 +477,8 @@ int ScanTaskProducer::Produce(
     bool partition_filter_applied,
     const ObExtTableHostApi *host,
     std::string &tasks_json,
-    bool force_sdk)
+    bool force_sdk,
+    bool block_sample)
 {
   int ret = OB_EXT_SUCCESS;
   tasks_json.clear();
@@ -559,7 +566,7 @@ int ScanTaskProducer::Produce(
   if (ret == OB_EXT_SUCCESS) {
     if (!splits.empty()) {
       AppendObFileScanDescriptors(
-          splits, *schema, option_overrides, tasks, allocator, force_sdk, host);
+          splits, *schema, option_overrides, tasks, allocator, force_sdk, block_sample, host);
     }
     doc.AddMember(
         rapidjson::StringRef(OB_EXT_K_PARTITION_FILTER_APPLIED),

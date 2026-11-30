@@ -148,7 +148,9 @@ static const char *const OB_EXT_K_OUTPUT_FORMAT = "output_format";  // hms: sd.o
 //   "location", "access_info" — structural (plugin skips when building scan opts)
 //   OB_EXT_K_CATALOG_CONTEXT — opaque object from load_schema (plugin-only)
 //   OB_EXT_K_EXT_OPTIONS — per-query tuning blob (nested object, merged flat)
+//   OB_EXT_K_BLOCK_SAMPLE — optional bool; true when planning a SAMPLE BLOCK scan
 // OB passes ext_options and catalog_context as verbatim JSON fragments.
 static const char *const OB_EXT_K_EXT_OPTIONS  = "ext_options";
+static const char *const OB_EXT_K_BLOCK_SAMPLE = "block_sample";
 
 #endif  // OB_EXTERNAL_TABLE_PROTOCOL_H

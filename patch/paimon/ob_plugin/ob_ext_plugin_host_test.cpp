@@ -296,6 +296,38 @@ TEST(ObExtPluginHostTest, ForceSdkTypeIsRejectedBeforePlanningIo) {
   }
 }
 
+TEST(ObExtPluginHostTest, BlockSampleTypeIsRejectedBeforePlanningIo) {
+  const ObExtTablePluginApi *api = ob_ext_table_plugin_get_api(OB_EXT_TABLE_PLUGIN_ABI_VERSION);
+  ASSERT_NE(nullptr, api);
+  ObExtTableHostApi host{};
+  int io_calls = 0;
+  host.ctx = &io_calls;
+  host.io.file_open = [](void *ctx, const char *) -> void * {
+    ++*static_cast<int *>(ctx); return nullptr;
+  };
+  host.io.file_exists = [](void *ctx, const char *) -> int32_t {
+    ++*static_cast<int *>(ctx); return OB_EXT_ENTRY_NOT_EXIST;
+  };
+  host.io.file_status = [](void *ctx, const char *, int64_t *, int64_t *, int32_t *) -> int32_t {
+    ++*static_cast<int *>(ctx); return OB_EXT_ENTRY_NOT_EXIST;
+  };
+  host.io.list_dir = [](void *ctx, const char *, void (*)(void *, const char *, int32_t),
+                        void *) -> int32_t {
+    ++*static_cast<int *>(ctx); return OB_EXT_ENTRY_NOT_EXIST;
+  };
+  for (const char *value : {"1", "\"true\"", "null", "[]", "{}"}) {
+    const std::string options = std::string("{\"block_sample\":") + value + "}";
+    char *tasks = nullptr;
+    int32_t length = 0;
+    EXPECT_EQ(OB_EXT_INVALID_ARGUMENT,
+              api->plan_create("/no-table-required", options.c_str(), nullptr, nullptr,
+                               -1, 1, &host, &tasks, &length));
+    EXPECT_EQ(nullptr, tasks);
+    EXPECT_EQ(0, length);
+    EXPECT_EQ(0, io_calls);
+  }
+}
+
 TEST(ObExtPluginHostTest, ReaderDoesNotInterpretForceSdkValue) {
   const ObExtTablePluginApi *api = ob_ext_table_plugin_get_api(OB_EXT_TABLE_PLUGIN_ABI_VERSION);
   ASSERT_NE(nullptr, api);
@@ -591,6 +623,63 @@ TEST_F(PlanFixture, SelectorsAndTableOptions) {
   output.clear();
   ASSERT_EQ(OB_EXT_SUCCESS, Plan(table.string(), R"({"scan.tag-name":"1"})", output));
   CheckTaskCount(output, false);
+}
+
+TEST_F(PlanFixture, BlockSampleForcesSdkForDvEnabledTable) {
+  auto count_native_tasks = [](const std::string& output, size_t& total_tasks,
+                               size_t& native_tasks) {
+    rapidjson::Document doc;
+    doc.Parse(output.c_str());
+    ASSERT_FALSE(doc.HasParseError()) << output;
+    ASSERT_TRUE(doc.IsObject());
+    ASSERT_TRUE(doc.HasMember("tasks") && doc["tasks"].IsArray());
+    total_tasks = doc["tasks"].Size();
+    native_tasks = 0;
+    for (const auto& task : doc["tasks"].GetArray()) {
+      if (task.HasMember("ob_file_scan") && !task["ob_file_scan"].IsNull()) {
+        ++native_tasks;
+      }
+    }
+  };
+
+  fs::rename(pending, table / "snapshot");
+  std::string output;
+  size_t total = 0;
+  size_t native = 0;
+
+  // Non-DV table under block_sample keeps native handoffs unchanged.
+  ASSERT_EQ(OB_EXT_SUCCESS, Plan(table.string(), R"({"block_sample":true})", output));
+  count_native_tasks(output, total, native);
+  ASSERT_GT(total, 0u);
+  EXPECT_GT(native, 0u) << output;
+
+  // DV-enabled table keeps native handoffs for normal scans, but routes all splits
+  // (including non-DV splits) to SDK under block_sample to match baseline behavior.
+  // snapshot-1 is pinned to schema-0, so enable deletion-vectors on schema-0 directly.
+  {
+    const fs::path schema0 = table / "schema/schema-0";
+    std::ifstream in(schema0);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    rapidjson::Document doc;
+    doc.Parse(text.c_str());
+    ASSERT_FALSE(doc.HasParseError());
+    doc["options"].AddMember("deletion-vectors.enabled", "true", doc.GetAllocator());
+    rapidjson::StringBuffer buffer;
+    rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+    doc.Accept(writer);
+    std::ofstream(schema0) << buffer.GetString();
+  }
+  output.clear();
+  ASSERT_EQ(OB_EXT_SUCCESS, Plan(table.string(), R"({"block_sample":false})", output));
+  count_native_tasks(output, total, native);
+  ASSERT_GT(total, 0u);
+  EXPECT_GT(native, 0u) << output;
+
+  output.clear();
+  ASSERT_EQ(OB_EXT_SUCCESS, Plan(table.string(), R"({"block_sample":true})", output));
+  count_native_tasks(output, total, native);
+  ASSERT_GT(total, 0u);
+  EXPECT_EQ(0u, native) << output;
 }
 
 }  // namespace
