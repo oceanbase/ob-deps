@@ -1,0 +1,8 @@
+The ja_stoptags.txt, ja_stopwords.txt and ko_stoptags.txt resources are
+adapted from the Kuromoji and Nori analyzers in Apache Lucene 9.12.2.
+
+Apache Lucene
+Copyright 2001-2024 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).
