@@ -1,0 +1,33 @@
+# Apache Lucene 9.12.2: Nori KoreanPartOfSpeechStopFilter.DEFAULT_STOP_TAGS (E and J expanded for ko-dic)
+# Copyright 2001-2024 The Apache Software Foundation. Apache License 2.0 (see LICENSE).
+# This product includes software developed at The Apache Software Foundation (http://www.apache.org/).
+EP
+EF
+EC
+ETN
+ETM
+IC
+JKS
+JKC
+JKG
+JKO
+JKB
+JKV
+JKQ
+JX
+JC
+MAG
+MAJ
+MM
+SP
+SSC
+SSO
+SC
+SE
+XPN
+XSA
+XSN
+XSV
+UNA
+NA
+VSV
