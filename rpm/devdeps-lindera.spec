@@ -12,6 +12,7 @@ BuildRequires: unzip
 %define _prefix /usr/local/oceanbase/deps/devel
 %define dictdir %{_prefix}/share/lindera/%{version}
 %define debug_package %{nil}
+%define __strip /bin/true
 
 %description
 Static Rust library, C header and IPADIC and ko-dic dictionaries for Japanese and Korean text analysis with Lindera.
