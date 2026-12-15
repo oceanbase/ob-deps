@@ -14,6 +14,8 @@
 
 #include "ob_ext_scan_task_producer.h"
 
+#include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -634,7 +636,7 @@ TEST(ObExtScanTaskProducerTest, PrimaryKeyRawConvertibleParquetOmitsExactRowCoun
   EXPECT_FALSE(task[OB_EXT_K_OB_FILE_SCAN].HasMember(OB_EXT_K_OB_FILE_SCAN_EXACT_ROW_COUNT));
 }
 
-TEST(ObExtScanTaskProducerTest, DeletionFileOrBeforeFilesFallBackToSdkEvenIfDvDisabled)
+TEST(ObExtScanTaskProducerTest, HistoricalDvUsesNativeScanButBeforeFilesStayOnSdk)
 {
   auto schema_result = paimon::TableSchema::Create(
       0, arrow::schema({arrow::field("id", arrow::int64())}), {}, {},
@@ -657,7 +659,11 @@ TEST(ObExtScanTaskProducerTest, DeletionFileOrBeforeFilesFallBackToSdkEvenIfDvDi
     ProduceAndParseSingleSplit(schema, split.value(), {}, result);
     const auto &task = result[OB_EXT_K_TASKS][0];
     EXPECT_TRUE(task.HasMember(OB_EXT_K_PLUGIN_SPLIT));
-    EXPECT_FALSE(task.HasMember(OB_EXT_K_OB_FILE_SCAN));
+    ASSERT_TRUE(task.HasMember(OB_EXT_K_OB_FILE_SCAN));
+    const auto &scan = task[OB_EXT_K_OB_FILE_SCAN];
+    EXPECT_EQ(2, scan[OB_EXT_K_OB_FILE_SCAN_VERSION].GetInt());
+    EXPECT_TRUE(scan[OB_EXT_K_FILES][0].HasMember(OB_EXT_K_PAIMON_DV));
+    EXPECT_FALSE(scan.HasMember(OB_EXT_K_OB_FILE_SCAN_EXACT_ROW_COUNT));
   }
 
   {
@@ -693,12 +699,12 @@ TEST(ObExtScanTaskProducerTest, DeletionFileOrBeforeFilesFallBackToSdkEvenIfDvDi
   }
 }
 
-TEST(ObExtScanTaskProducerTest, DvAndDataEvolutionTablesStayOnSdkFallback)
+TEST(ObExtScanTaskProducerTest, DvAndDataEvolutionTablesDisableExactRowCount)
 {
-  const std::vector<const char *> sdk_options = {
+  const std::vector<const char *> options = {
       paimon::Options::DELETION_VECTORS_ENABLED,
       paimon::Options::DATA_EVOLUTION_ENABLED};
-  for (const char *opt : sdk_options) {
+  for (const char *opt : options) {
     SCOPED_TRACE(opt);
     auto schema_result = paimon::TableSchema::Create(
         0, arrow::schema({arrow::field("id", arrow::int64())}), {}, {}, {{opt, "true"}});
@@ -718,7 +724,14 @@ TEST(ObExtScanTaskProducerTest, DvAndDataEvolutionTablesStayOnSdkFallback)
     ProduceAndParseSingleSplit(schema, split.value(), {}, result);
     const auto &task = result[OB_EXT_K_TASKS][0];
     EXPECT_TRUE(task.HasMember(OB_EXT_K_PLUGIN_SPLIT));
-    EXPECT_FALSE(task.HasMember(OB_EXT_K_OB_FILE_SCAN));
+    if (std::string(opt) == paimon::Options::DELETION_VECTORS_ENABLED) {
+      ASSERT_TRUE(task.HasMember(OB_EXT_K_OB_FILE_SCAN));
+      const auto &scan = task[OB_EXT_K_OB_FILE_SCAN];
+      EXPECT_EQ(1, scan[OB_EXT_K_OB_FILE_SCAN_VERSION].GetInt());
+      EXPECT_FALSE(scan.HasMember(OB_EXT_K_OB_FILE_SCAN_EXACT_ROW_COUNT));
+    } else {
+      EXPECT_FALSE(task.HasMember(OB_EXT_K_OB_FILE_SCAN));
+    }
   }
 }
 
@@ -833,8 +846,11 @@ TEST_P(NativePlanEligibilityTest, RoutesEachOriginalSplitIndependently)
 {
   const std::string scenario = GetParam();
   std::map<std::string, std::string> options;
-  if (scenario == "dv") {
+  if (scenario == "dv" || scenario == "dv_bitmap64" || scenario == "dv_block_sample") {
     options["deletion-vectors.enabled"] = "true";
+    if (scenario == "dv_bitmap64") {
+      options["deletion-vectors.bitmap64"] = "true";
+    }
   } else if (scenario == "data_evolution") {
     options["data-evolution.enabled"] = "true";
   }
@@ -885,9 +901,11 @@ TEST_P(NativePlanEligibilityTest, RoutesEachOriginalSplitIndependently)
   ObExtTableHostApi host = {};
   std::string tasks_json;
   const int expected_ret = scenario == "unknown_size" ? OB_EXT_INVALID_DATA : OB_EXT_SUCCESS;
+  const bool block_sample =
+      scenario == "dv_block_sample" || scenario == "block_sample_no_dv";
   ASSERT_EQ(expected_ret, ScanTaskProducer::Produce(
       plan, paimon::GetDefaultPool(), schema, options, true, &host, tasks_json,
-      scenario == "force_sdk"));
+      scenario == "force_sdk", block_sample));
   if (scenario == "unknown_size") {
     EXPECT_TRUE(tasks_json.empty());
     return;
@@ -906,17 +924,26 @@ TEST_P(NativePlanEligibilityTest, RoutesEachOriginalSplitIndependently)
     if (i == 1 && scenario == "indexed") {
       EXPECT_EQ(-1, task[OB_EXT_K_ROW_COUNT].GetInt64());
     }
-    const bool table_fallback =
-        scenario == "force_sdk" || scenario == "dv" || scenario == "data_evolution";
+    const bool table_fallback = scenario == "force_sdk" || scenario == "dv_bitmap64"
+        || scenario == "dv_block_sample" || scenario == "data_evolution";
     const bool native = !table_fallback
-        && (i == 0 || scenario == "all_raw" || scenario == "pk" || scenario == "mixed_format");
-    EXPECT_EQ(native, task.HasMember(OB_EXT_K_OB_FILE_SCAN));
+        && (i == 0 || scenario == "all_raw" || scenario == "pk" || scenario == "mixed_format"
+            || scenario == "dv" || scenario == "block_sample_no_dv");
+    ASSERT_EQ(native, task.HasMember(OB_EXT_K_OB_FILE_SCAN));
+    if (scenario == "dv" || scenario == "block_sample_no_dv") {
+      // Neither split has a deletion file.
+      EXPECT_EQ(1, task[OB_EXT_K_OB_FILE_SCAN][OB_EXT_K_OB_FILE_SCAN_VERSION].GetInt());
+      if (scenario == "dv") {
+        EXPECT_FALSE(task[OB_EXT_K_OB_FILE_SCAN].HasMember(OB_EXT_K_OB_FILE_SCAN_EXACT_ROW_COUNT));
+      }
+    }
   }
 }
 
 INSTANTIATE_TEST_SUITE_P(Native, NativePlanEligibilityTest, ::testing::Values(
-    "all_raw", "force_sdk", "pk", "dv", "data_evolution", "non_raw", "indexed", "schema_mismatch",
-    "delete_rows", "unknown_rows", "unknown_size", "unsupported_format", "mixed_format"));
+    "all_raw", "force_sdk", "pk", "dv", "dv_bitmap64", "dv_block_sample", "block_sample_no_dv",
+    "data_evolution", "non_raw", "indexed", "schema_mismatch", "delete_rows", "unknown_rows",
+    "unknown_size", "unsupported_format", "mixed_format"));
 
 TEST(ObExtScanTaskProducerTest, ValidatesDataAndIndexedSplitFileBytes)
 {
@@ -981,20 +1008,32 @@ class PrimaryKeyQualificationTest : public ::testing::TestWithParam<const char *
 
 TEST_P(PrimaryKeyQualificationTest, IsAtomicPerSplit)
 {
-  for (const std::string scenario : {"valid", "unknown_delete", "delete_rows", "streaming",
-                                    "orc", "schema", "non_raw", "dv"}) {
+  for (const std::string scenario : {"valid", "valid_orc", "mixed_orc", "unknown_delete",
+                                     "delete_rows", "streaming", "schema", "non_raw",
+                                     "native_dv", "native_orc_dv", "bitmap64_dv",
+                                     "block_sample_dv", "block_sample_orc_dv"}) {
     SCOPED_TRACE(scenario);
     auto schema_result = paimon::TableSchema::Create(
         0, arrow::schema({arrow::field("id", arrow::int64())}), {}, {"id"},
         {{"merge-engine", GetParam()}});
     ASSERT_TRUE(schema_result.ok());
     std::shared_ptr<paimon::TableSchema> schema(std::move(schema_result).value());
+    const bool orc_split = scenario == "valid_orc" || scenario == "native_orc_dv"
+        || scenario == "block_sample_orc_dv";
+    const bool block_sample =
+        scenario == "block_sample_dv" || scenario == "block_sample_orc_dv";
+    const bool has_dv_files = scenario == "native_dv" || scenario == "native_orc_dv"
+        || scenario == "bitmap64_dv" || block_sample;
     std::vector<std::shared_ptr<paimon::Split>> splits;
     for (int i = 0; i < 2; ++i) {
       std::vector<std::shared_ptr<paimon::DataFileMeta>> files;
       for (int f = 0; f < 2; ++f) {
+        const char *file_name = "a.parquet";
+        if (i == 1 && (orc_split || (f == 1 && scenario == "mixed_orc"))) {
+          file_name = "b.orc";
+        }
         auto file = paimon::DataFileMeta::ForAppend(
-            i == 1 && f == 1 && scenario == "orc" ? "b.orc" : "a.parquet",
+            file_name,
             10, 3, paimon::SimpleStats::EmptyStats(), 0, 0, 0,
             paimon::FileSource::Append(), std::nullopt, std::nullopt, std::nullopt, std::nullopt);
         ASSERT_TRUE(file.ok());
@@ -1015,6 +1054,10 @@ TEST_P(PrimaryKeyQualificationTest, IsAtomicPerSplit)
       paimon::DataSplitImpl::Builder builder(
           paimon::BinaryRow::EmptyRow(), i, "/fixture/bucket-" + std::to_string(i),
           std::move(files));
+      if (i == 1 && has_dv_files) {
+        builder.WithDataDeletionFiles(
+            {std::nullopt, paimon::DeletionFile("file:/fixture/index", 1, 22, 1)});
+      }
       // Model the SDK decision; this tests plugin qualification, not SDK planning.
       auto split = builder.RawConvertible(!(i == 1 && scenario == "non_raw"))
           .IsStreaming(i == 1 && scenario == "streaming").Build();
@@ -1022,19 +1065,43 @@ TEST_P(PrimaryKeyQualificationTest, IsAtomicPerSplit)
       splits.push_back(split.value());
     }
     std::map<std::string, std::string> options;
-    if (scenario == "dv") options["deletion-vectors.enabled"] = "true";
+    const bool native_dv = scenario == "native_dv" || scenario == "native_orc_dv";
+    if (has_dv_files) {
+      options["deletion-vectors.enabled"] = "true";
+    }
+    if (scenario == "bitmap64_dv") {
+      options["deletion-vectors.bitmap64"] = "true";
+    }
     auto plan = std::make_shared<paimon::PlanImpl>(std::optional<int64_t>(3), splits);
     ObExtTableHostApi host = {};
     std::string json;
     ASSERT_EQ(OB_EXT_SUCCESS, ScanTaskProducer::Produce(
-        plan, paimon::GetDefaultPool(), schema, options, false, &host, json));
+        plan, paimon::GetDefaultPool(), schema, options, false, &host, json, false, block_sample));
     rapidjson::Document result;
     result.Parse(json.data(), json.size());
     ASSERT_FALSE(result.HasParseError());
     const auto &tasks = result[OB_EXT_K_TASKS];
     ASSERT_EQ(2U, tasks.Size());
-    EXPECT_EQ(scenario != "dv", tasks[0].HasMember(OB_EXT_K_OB_FILE_SCAN)) << scenario;
-    EXPECT_EQ(scenario == "valid", tasks[1].HasMember(OB_EXT_K_OB_FILE_SCAN)) << scenario;
+    const bool expect_split0_native = scenario != "bitmap64_dv" && !block_sample;
+    const bool expect_split1_native =
+        scenario == "valid" || scenario == "valid_orc" || native_dv;
+    EXPECT_EQ(expect_split0_native, tasks[0].HasMember(OB_EXT_K_OB_FILE_SCAN)) << scenario;
+    ASSERT_EQ(expect_split1_native, tasks[1].HasMember(OB_EXT_K_OB_FILE_SCAN)) << scenario;
+    if (expect_split1_native) {
+      const auto &scan = tasks[1][OB_EXT_K_OB_FILE_SCAN];
+      EXPECT_STREQ(orc_split ? "orc" : "parquet", scan[OB_EXT_K_OB_FILE_SCAN_FORMAT].GetString());
+      EXPECT_EQ(native_dv ? 2 : 1, scan[OB_EXT_K_OB_FILE_SCAN_VERSION].GetInt());
+      if (native_dv) {
+        const auto &files = scan[OB_EXT_K_FILES];
+        EXPECT_FALSE(files[0].HasMember(OB_EXT_K_PAIMON_DV));
+        ASSERT_TRUE(files[1].HasMember(OB_EXT_K_PAIMON_DV));
+        const auto &dv = files[1][OB_EXT_K_PAIMON_DV];
+        EXPECT_STREQ("file:///fixture/index", dv[OB_EXT_K_OB_FILE_SCAN_PATH].GetString());
+        EXPECT_EQ(1, dv[OB_EXT_K_OFFSET].GetInt64());
+        EXPECT_EQ(22, dv[OB_EXT_K_LENGTH].GetInt64());
+        EXPECT_EQ(1, dv[OB_EXT_K_CARDINALITY].GetInt64());
+      }
+    }
     EXPECT_GT(tasks[1][OB_EXT_K_PLUGIN_SPLIT].GetStringLength(), 0U);
   }
 }
@@ -1059,6 +1126,225 @@ TEST(ObExtScanTaskProducerTest, RawConvertibleSurvivesFallbackWrapper)
     EXPECT_EQ(raw, public_split.RawConvertible());
     ASSERT_EQ(1U, public_split.GetFileList().size());
     EXPECT_EQ("/fixture/bucket-0/fixture.parquet", public_split.GetFileList()[0].file_path);
+  }
+}
+
+TEST(ObExtScanTaskProducerTest, HistoricalDvSplitFallsBackWhenDvDisallowed)
+{
+  auto schema_result = paimon::TableSchema::Create(
+      0, arrow::schema({arrow::field("id", arrow::int64())}), {}, {"id"},
+      {{"deletion-vectors.enabled", "false"}});
+  ASSERT_TRUE(schema_result.ok());
+  std::shared_ptr<paimon::TableSchema> schema(std::move(schema_result).value());
+
+  std::vector<std::shared_ptr<paimon::Split>> splits;
+  for (int i = 0; i < 2; ++i) {
+    auto file = paimon::DataFileMeta::ForAppend(
+        "a.parquet", 10, 3, paimon::SimpleStats::EmptyStats(), 0, 0, 0,
+        paimon::FileSource::Append(), std::nullopt, std::nullopt, std::nullopt, std::nullopt);
+    ASSERT_TRUE(file.ok());
+    file.value()->delete_row_count = 0;
+    paimon::DataSplitImpl::Builder builder(
+        paimon::BinaryRow::EmptyRow(), i, "/fixture/bucket-" + std::to_string(i), {file.value()});
+    if (i == 1) {
+      builder.WithDataDeletionFiles({paimon::DeletionFile("file:/fixture/index", 1, 22, 1)});
+    }
+    auto split = builder.RawConvertible(true).Build();
+    ASSERT_TRUE(split.ok());
+    splits.push_back(split.value());
+  }
+  auto plan = std::make_shared<paimon::PlanImpl>(std::optional<int64_t>(1), splits);
+  ObExtTableHostApi host = {};
+
+  for (const bool via_block_sample : {false, true}) {
+    SCOPED_TRACE(via_block_sample);
+    std::map<std::string, std::string> options;
+    if (!via_block_sample) {
+      options["deletion-vectors.bitmap64"] = "true";
+    }
+    std::string json;
+    ASSERT_EQ(OB_EXT_SUCCESS, ScanTaskProducer::Produce(
+        plan, paimon::GetDefaultPool(), schema, options, false, &host, json, false,
+        via_block_sample));
+    rapidjson::Document result;
+    result.Parse(json.data(), json.size());
+    ASSERT_FALSE(result.HasParseError());
+    const auto &tasks = result[OB_EXT_K_TASKS];
+    ASSERT_EQ(2U, tasks.Size());
+    ASSERT_TRUE(tasks[0].HasMember(OB_EXT_K_OB_FILE_SCAN));
+    EXPECT_EQ(1, tasks[0][OB_EXT_K_OB_FILE_SCAN][OB_EXT_K_OB_FILE_SCAN_VERSION].GetInt());
+    EXPECT_FALSE(tasks[1].HasMember(OB_EXT_K_OB_FILE_SCAN));
+  }
+}
+
+TEST(ObExtScanTaskProducerTest, AppendOnlyDeletionVectorsAndOptionalCardinality)
+{
+  auto schema_result = paimon::TableSchema::Create(
+      0, arrow::schema({arrow::field("id", arrow::int64())}), {}, {},
+      {{"deletion-vectors.enabled", "true"}});
+  ASSERT_TRUE(schema_result.ok());
+  std::shared_ptr<paimon::TableSchema> schema(std::move(schema_result).value());
+
+  std::vector<std::shared_ptr<paimon::Split>> splits;
+  for (int i = 0; i < 2; ++i) {
+    auto file = paimon::DataFileMeta::ForAppend(
+        i == 0 ? "a.parquet" : "b.orc", 10, 3, paimon::SimpleStats::EmptyStats(), 0, 0, 0,
+        paimon::FileSource::Append(), std::nullopt, std::nullopt, std::nullopt, std::nullopt);
+    ASSERT_TRUE(file.ok());
+    paimon::DataSplitImpl::Builder builder(
+        paimon::BinaryRow::EmptyRow(), i, "/fixture/bucket-" + std::to_string(i), {file.value()});
+    builder.WithDataDeletionFiles({i == 0
+        ? paimon::DeletionFile("file:/fixture/index", 1, 22, 1)
+        : paimon::DeletionFile("oss://bucket/index", 2, 22, std::nullopt)});
+    auto split = builder.RawConvertible(true).Build();
+    ASSERT_TRUE(split.ok());
+    splits.push_back(split.value());
+  }
+  auto plan = std::make_shared<paimon::PlanImpl>(std::optional<int64_t>(1), splits);
+  ObExtTableHostApi host = {};
+
+  std::string json;
+  ASSERT_EQ(OB_EXT_SUCCESS, ScanTaskProducer::Produce(
+      plan, paimon::GetDefaultPool(), schema, {}, false, &host, json));
+  rapidjson::Document result;
+  result.Parse(json.data(), json.size());
+  ASSERT_FALSE(result.HasParseError());
+  const auto &tasks = result[OB_EXT_K_TASKS];
+  ASSERT_EQ(2U, tasks.Size());
+  ASSERT_TRUE(tasks[0].HasMember(OB_EXT_K_OB_FILE_SCAN));
+  ASSERT_TRUE(tasks[1].HasMember(OB_EXT_K_OB_FILE_SCAN));
+  EXPECT_EQ(2, tasks[0][OB_EXT_K_OB_FILE_SCAN][OB_EXT_K_OB_FILE_SCAN_VERSION].GetInt());
+  EXPECT_EQ(2, tasks[1][OB_EXT_K_OB_FILE_SCAN][OB_EXT_K_OB_FILE_SCAN_VERSION].GetInt());
+  const auto &dv0 = tasks[0][OB_EXT_K_OB_FILE_SCAN][OB_EXT_K_FILES][0][OB_EXT_K_PAIMON_DV];
+  EXPECT_STREQ("file:///fixture/index", dv0[OB_EXT_K_OB_FILE_SCAN_PATH].GetString());
+  ASSERT_TRUE(dv0.HasMember(OB_EXT_K_CARDINALITY));
+  EXPECT_EQ(1, dv0[OB_EXT_K_CARDINALITY].GetInt64());
+  const auto &dv1 = tasks[1][OB_EXT_K_OB_FILE_SCAN][OB_EXT_K_FILES][0][OB_EXT_K_PAIMON_DV];
+  EXPECT_STREQ("oss://bucket/index", dv1[OB_EXT_K_OB_FILE_SCAN_PATH].GetString());
+  EXPECT_FALSE(dv1.HasMember(OB_EXT_K_CARDINALITY));
+
+  // Block sampling on a DV-enabled append-only table falls back all splits to SDK.
+  std::string sample_json;
+  ASSERT_EQ(OB_EXT_SUCCESS, ScanTaskProducer::Produce(
+      plan, paimon::GetDefaultPool(), schema, {}, false, &host, sample_json, false, true));
+  rapidjson::Document sample_result;
+  sample_result.Parse(sample_json.data(), sample_json.size());
+  ASSERT_FALSE(sample_result.HasParseError());
+  EXPECT_FALSE(sample_result[OB_EXT_K_TASKS][0].HasMember(OB_EXT_K_OB_FILE_SCAN));
+  EXPECT_FALSE(sample_result[OB_EXT_K_TASKS][1].HasMember(OB_EXT_K_OB_FILE_SCAN));
+}
+
+TEST(ObExtScanTaskProducerTest, OptionOverridesControlBitmap64Gating)
+{
+  auto make_plan = [](std::shared_ptr<paimon::Plan> &out_plan) {
+    auto file = paimon::DataFileMeta::ForAppend(
+        "a.parquet", 10, 3, paimon::SimpleStats::EmptyStats(), 0, 0, 0,
+        paimon::FileSource::Append(), std::nullopt, std::nullopt, std::nullopt, std::nullopt);
+    ASSERT_TRUE(file.ok());
+    file.value()->delete_row_count = 0;
+    paimon::DataSplitImpl::Builder builder(
+        paimon::BinaryRow::EmptyRow(), 0, "/fixture/bucket-0", {file.value()});
+    builder.WithDataDeletionFiles({paimon::DeletionFile("file:/fixture/index", 1, 22, 1)});
+    auto split = builder.RawConvertible(true).Build();
+    ASSERT_TRUE(split.ok());
+    out_plan = std::make_shared<paimon::PlanImpl>(
+        std::optional<int64_t>(1), std::vector<std::shared_ptr<paimon::Split>>{split.value()});
+  };
+  std::shared_ptr<paimon::Plan> plan;
+  make_plan(plan);
+  ObExtTableHostApi host = {};
+
+  for (const bool schema_bitmap64 : {false, true}) {
+    SCOPED_TRACE(schema_bitmap64);
+    auto schema_result = paimon::TableSchema::Create(
+        0, arrow::schema({arrow::field("id", arrow::int64())}), {}, {"id"},
+        {{"deletion-vectors.enabled", "true"},
+         {"deletion-vectors.bitmap64", schema_bitmap64 ? "true" : "false"}});
+    ASSERT_TRUE(schema_result.ok());
+    std::shared_ptr<paimon::TableSchema> schema(std::move(schema_result).value());
+    std::map<std::string, std::string> overrides = {
+        {"deletion-vectors.bitmap64", schema_bitmap64 ? "false" : "true"}};
+    std::string json;
+    ASSERT_EQ(OB_EXT_SUCCESS, ScanTaskProducer::Produce(
+        plan, paimon::GetDefaultPool(), schema, overrides, false, &host, json));
+    rapidjson::Document result;
+    result.Parse(json.data(), json.size());
+    ASSERT_FALSE(result.HasParseError());
+    const auto &task = result[OB_EXT_K_TASKS][0];
+    EXPECT_EQ(schema_bitmap64, task.HasMember(OB_EXT_K_OB_FILE_SCAN));
+    if (schema_bitmap64) {
+      EXPECT_EQ(2, task[OB_EXT_K_OB_FILE_SCAN][OB_EXT_K_OB_FILE_SCAN_VERSION].GetInt());
+    }
+  }
+}
+
+TEST(ObExtScanTaskProducerTest, RejectsInvalidDeletionVectorMetadataPerSplit)
+{
+  auto schema_result = paimon::TableSchema::Create(
+      0, arrow::schema({arrow::field("id", arrow::int64())}), {}, {"id"},
+      {{"deletion-vectors.enabled", "true"}});
+  ASSERT_TRUE(schema_result.ok());
+  std::shared_ptr<paimon::TableSchema> schema(std::move(schema_result).value());
+
+  const char *scenarios[] = {
+      "empty_path", "negative_offset", "length_too_small", "length_too_large",
+      "offset_overflow", "negative_cardinality", "cardinality_gt_rows", "count_mismatch"};
+  for (const std::string scenario : scenarios) {
+    SCOPED_TRACE(scenario);
+    std::vector<std::shared_ptr<paimon::Split>> splits;
+    for (int i = 0; i < 2; ++i) {
+      std::vector<std::shared_ptr<paimon::DataFileMeta>> files;
+      for (int f = 0; f < (i == 1 ? 2 : 1); ++f) {
+        auto file = paimon::DataFileMeta::ForAppend(
+            f == 0 ? "a.parquet" : "b.parquet", 10, 3, paimon::SimpleStats::EmptyStats(), 0, 0, 0,
+            paimon::FileSource::Append(), std::nullopt, std::nullopt, std::nullopt, std::nullopt);
+        ASSERT_TRUE(file.ok());
+        file.value()->delete_row_count = 0;
+        files.push_back(file.value());
+      }
+      paimon::DataSplitImpl::Builder builder(
+          paimon::BinaryRow::EmptyRow(), i, "/fixture/bucket-" + std::to_string(i),
+          std::move(files));
+      if (i == 1) {
+        if (scenario == "count_mismatch") {
+          builder.WithDataDeletionFiles({paimon::DeletionFile("file:/fixture/index", 1, 22, 1)});
+        } else {
+          paimon::DeletionFile bad("file:/fixture/index", 1, 22, 1);
+          if (scenario == "empty_path") {
+            bad.path.clear();
+          } else if (scenario == "negative_offset") {
+            bad.offset = -1;
+          } else if (scenario == "length_too_small") {
+            bad.length = 4;
+          } else if (scenario == "length_too_large") {
+            bad.length = static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 1;
+          } else if (scenario == "offset_overflow") {
+            bad.offset = std::numeric_limits<int64_t>::max() - 20;
+            bad.length = 22;
+          } else if (scenario == "negative_cardinality") {
+            bad.cardinality = -1;
+          } else if (scenario == "cardinality_gt_rows") {
+            bad.cardinality = 4;
+          }
+          builder.WithDataDeletionFiles({std::nullopt, bad});
+        }
+      }
+      auto split = builder.RawConvertible(true).Build();
+      ASSERT_TRUE(split.ok());
+      splits.push_back(split.value());
+    }
+    auto plan = std::make_shared<paimon::PlanImpl>(std::optional<int64_t>(1), splits);
+    ObExtTableHostApi host = {};
+    std::string json;
+    ASSERT_EQ(OB_EXT_SUCCESS, ScanTaskProducer::Produce(
+        plan, paimon::GetDefaultPool(), schema, {}, false, &host, json));
+    rapidjson::Document result;
+    result.Parse(json.data(), json.size());
+    ASSERT_FALSE(result.HasParseError());
+    const auto &tasks = result[OB_EXT_K_TASKS];
+    ASSERT_EQ(2U, tasks.Size());
+    EXPECT_TRUE(tasks[0].HasMember(OB_EXT_K_OB_FILE_SCAN)) << scenario;
+    EXPECT_FALSE(tasks[1].HasMember(OB_EXT_K_OB_FILE_SCAN)) << scenario;
   }
 }
 

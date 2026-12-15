@@ -62,7 +62,8 @@ public:
       bool partition_filter_applied,
       const ObExtTableHostApi *host,
       std::string &tasks_json,
-      bool force_sdk = false);
+      bool force_sdk = false,
+      bool block_sample = false);
 };
 
 }  // namespace ob_ext_paimon

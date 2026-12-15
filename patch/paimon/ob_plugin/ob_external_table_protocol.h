@@ -103,6 +103,11 @@ static const char *const OB_EXT_K_OB_FILE_SCAN_BYTE_SIZE = "byte_size";
 static const char *const OB_EXT_K_OB_FILE_SCAN_CACHE_VERSION = "cache_version";
 // Optional bool on ob_file_scan: true when files[].row_count is exact for native count fast path.
 static const char *const OB_EXT_K_OB_FILE_SCAN_EXACT_ROW_COUNT = "exact_row_count";
+// ob_file_scan version 2: Parquet or ORC files with at least one Paimon Bitmap32 DV.
+// Each optional DV object has path, offset, length and optional cardinality.
+static const char *const OB_EXT_K_PAIMON_DV = "paimon_deletion_vector";
+static const char *const OB_EXT_K_OFFSET = "offset";
+static const char *const OB_EXT_K_CARDINALITY = "cardinality";
 // read_projection (OB->plugin): {"field_ids":[..]} (null/absent -> read all).
 static const char *const OB_EXT_K_FIELD_IDS   = "field_ids";
 // Opt-in exact source file URL per emitted row; appended as a dictionary column.
@@ -145,7 +150,9 @@ static const char *const OB_EXT_K_OUTPUT_FORMAT = "output_format";  // hms: sd.o
 //   "location", "access_info" — structural (plugin skips when building scan opts)
 //   OB_EXT_K_CATALOG_CONTEXT — opaque object from load_schema (plugin-only)
 //   OB_EXT_K_EXT_OPTIONS — per-query tuning blob (nested object, merged flat)
+//   OB_EXT_K_BLOCK_SAMPLE — optional bool; true when planning a SAMPLE BLOCK scan
 // OB passes ext_options and catalog_context as verbatim JSON fragments.
 static const char *const OB_EXT_K_EXT_OPTIONS  = "ext_options";
+static const char *const OB_EXT_K_BLOCK_SAMPLE = "block_sample";
 
 #endif  // OB_EXTERNAL_TABLE_PROTOCOL_H

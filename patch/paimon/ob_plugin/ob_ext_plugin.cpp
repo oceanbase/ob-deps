@@ -272,11 +272,15 @@ std::string json_value_to_string(const rapidjson::Value& v)
 }
 
 int parse_options_json(const char* options_json, std::map<std::string, std::string>& options,
-                       const ObExtTableHostApi* host, bool *force_sdk = nullptr)
+                       const ObExtTableHostApi* host, bool* force_sdk = nullptr,
+                       bool* block_sample = nullptr)
 {
   int ret = OB_EXT_SUCCESS;
   if (force_sdk != nullptr) {
     *force_sdk = false;
+  }
+  if (block_sample != nullptr) {
+    *block_sample = false;
   }
   options.clear();
   if (!is_empty_json(options_json)) {
@@ -294,6 +298,13 @@ int parse_options_json(const char* options_json, std::map<std::string, std::stri
           const std::string key(it->name.GetString(), it->name.GetStringLength());
           if (key == "location" || key == "access_info" || key == OB_EXT_K_CATALOG_CONTEXT) {
             // OB structural / catalog-context fields; not scan options — skip.
+          } else if (key == OB_EXT_K_BLOCK_SAMPLE) {
+            if (!it->value.IsBool()) {
+              OBEXT_LOG_WARN(host, "parse_options_json: block_sample must be boolean");
+              ret = OB_EXT_INVALID_ARGUMENT;
+            } else if (block_sample != nullptr) {
+              *block_sample = it->value.GetBool();
+            }
           } else if (key == OB_EXT_K_EXT_OPTIONS) {
             // Opaque per-query tuning blob: unwrap the nested object and merge
             // each member into the flat options map. Only structure is
@@ -2037,8 +2048,10 @@ static int obext_plan_create(const char* table_uri, const char* options_json,
       bool partition_filter_applied = false;
       std::shared_ptr<paimon::Predicate> exact_partition_range_predicate;
       bool force_sdk = false;
+      bool block_sample = false;
 
-      if (OB_EXT_SUCCESS != (ret = parse_options_json(options_json, options, host, &force_sdk))) {
+      if (OB_EXT_SUCCESS
+          != (ret = parse_options_json(options_json, options, host, &force_sdk, &block_sample))) {
         OBEXT_LOG_WARN(host, "plan_create: parse options_json failed, ret=%d", ret);
       }
       if (OB_EXT_SUCC(ret)) {
@@ -2083,7 +2096,8 @@ static int obext_plan_create(const char* table_uri, const char* options_json,
       if (OB_EXT_SUCC(ret)) {
         std::string tasks_json;
         ret = ob_ext_paimon::ScanTaskProducer::Produce(
-            plan, pool, pin.schema, options, partition_filter_applied, host, tasks_json, force_sdk);
+            plan, pool, pin.schema, options, partition_filter_applied, host, tasks_json, force_sdk,
+            block_sample);
         if (OB_EXT_SUCC(ret)) {
           ret = copy_string_to_host(host, tasks_json, out_tasks_json, out_len);
         }
