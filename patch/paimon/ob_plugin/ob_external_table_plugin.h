@@ -126,6 +126,7 @@
 ///                "partition_values":[{"field_id":N,"value":"2025-01-15"},
 ///                                    {"field_id":M,"value":null}],
 ///                "ob_file_scan":{"version":1,"file_format":"parquet",
+///                                "exact_row_count":true,
 ///                                "files":[{"path":"..","byte_size":N,
 ///                                           "row_count":N,"cache_version":V}]},
 ///                "plugin_split":".."}]}
@@ -142,7 +143,9 @@
 ///   reader; a valid descriptor selects the OB file reader, which does not fall
 ///   back to plugin_split during execution. Version 1 supports parquet/orc and
 ///   requires a non-empty files array whose entries have a non-empty path,
-///   non-negative size, and exact non-negative row_count. A present invalid
+///   non-negative size, and exact non-negative row_count. Optional boolean
+///   "exact_row_count":true asserts files[].row_count reflects exact surviving
+///   rows with no deletion vectors or unmerged deletes. A present invalid
 ///   descriptor, mixed presence, or mixed formats is a hard plan error.
 ///   Each file may additionally carry cache_version, a positive int64 opaque
 ///   file-content token, not necessarily a storage modification timestamp. The

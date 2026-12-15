@@ -101,6 +101,8 @@ static const char *const OB_EXT_K_OB_FILE_SCAN_PATH      = "path";
 static const char *const OB_EXT_K_OB_FILE_SCAN_BYTE_SIZE = "byte_size";
 // Optional positive int64 file-content version. Absence retains storage stat.
 static const char *const OB_EXT_K_OB_FILE_SCAN_CACHE_VERSION = "cache_version";
+// Optional bool on ob_file_scan: true when files[].row_count is exact for native count fast path.
+static const char *const OB_EXT_K_OB_FILE_SCAN_EXACT_ROW_COUNT = "exact_row_count";
 // read_projection (OB->plugin): {"field_ids":[..]} (null/absent -> read all).
 static const char *const OB_EXT_K_FIELD_IDS   = "field_ids";
 // Opt-in exact source file URL per emitted row; appended as a dictionary column.
