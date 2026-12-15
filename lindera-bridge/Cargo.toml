@@ -1,0 +1,17 @@
+[package]
+name = "ob-lindera-bridge"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+icu_properties = "=2.4.0"
+lindera = { version = "=7.3.0", default-features = false, features = ["analysis"] }
+unicode-normalization = "=0.1.26"
+
+[profile.release]
+panic = "unwind"

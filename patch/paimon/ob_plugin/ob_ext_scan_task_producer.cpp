@@ -102,6 +102,13 @@ bool IsOptionDisabled(const std::map<std::string, std::string> &options, const c
   return parsed.has_value() && !parsed.value();
 }
 
+bool HasDeletionFiles(const std::vector<std::optional<paimon::DeletionFile>> &deletion_files)
+{
+  return std::any_of(
+      deletion_files.begin(), deletion_files.end(),
+      [](const std::optional<paimon::DeletionFile> &file) { return file.has_value(); });
+}
+
 bool DetectObFileFormat(const std::string &file_path, std::string &file_format)
 {
   if (paimon::StringUtils::EndsWith(file_path, ".parquet")) {
@@ -257,6 +264,14 @@ bool BuildObFileScanDescriptor(
     fallback_reason = "empty_file_list";
     return false;
   }
+  if (!impl->BeforeFiles().empty()) {
+    fallback_reason = "before_files";
+    return false;
+  }
+  if (HasDeletionFiles(impl->BeforeDeletionFiles())) {
+    fallback_reason = "deletion_files";
+    return false;
+  }
 
   const auto &deletions = impl->DeletionFiles();
   if (!deletions.empty() && deletions.size() != file_list.size()) {
@@ -266,7 +281,8 @@ bool BuildObFileScanDescriptor(
   descriptor.files.reserve(file_list.size());
   for (size_t i = 0; i < file_list.size(); ++i) {
     const auto &file_meta = file_list[i];
-    if (file_meta.file_path.empty() || file_meta.file_size < 0 || file_meta.row_count < 0) {
+    if (file_meta.file_path.empty() || file_meta.file_size < 0 || file_meta.row_count < 0 ||
+        (file_meta.file_size == 0 && file_meta.row_count > 0)) {
       fallback_reason = "invalid_file_metadata";
       return false;
     }
@@ -361,6 +377,10 @@ void AppendObFileScanDescriptors(
   // Block sampling reads selected pages in a different row coordinate system; keep
   // DV-enabled tables on the baseline SDK path during block sampling.
   const bool allow_dv = !block_sample && bitmap64_disabled;
+  const bool allow_exact_row_count =
+      !dv_enabled && schema.PrimaryKeys().empty() &&
+      IsOptionDisabled(schema.Options(), paimon::Options::DELETION_VECTORS_ENABLED) &&
+      IsOptionDisabled(schema.Options(), paimon::Options::DATA_EVOLUTION_ENABLED);
   if (force_sdk) {
     table_reason = "force_sdk_reader";
   } else if (!IsOptionDisabled(effective_options,
@@ -397,14 +417,17 @@ void AppendObFileScanDescriptors(
       native = false;
       reason = "unsupported_deletion_vector";
     }
+    const bool exact_row_count =
+        native && allow_exact_row_count && !descriptor.has_dv && descriptor.file_format == "parquet";
     OBEXT_LOG_TRACE(
         host,
         "plugin split plan: schema_id=%ld "
         "parent_split_id=%ld "
-        "raw=%s eligible=%d reason=%s reader=%s child_count=%ld",
+        "raw=%s eligible=%d reason=%s reader=%s exact_row_count=%d child_count=%ld",
         schema.Id(), static_cast<int64_t>(i), raw,
         native, native ? "eligible" : reason,
         native ? descriptor.file_format.c_str() : "sdk",
+        exact_row_count ? 1 : 0,
         native ? static_cast<int64_t>(descriptor.files.size()) : 1L);
     // Qualification is atomic for the entire original split, including all
     // files.
@@ -421,6 +444,10 @@ void AppendObFileScanDescriptors(
             static_cast<rapidjson::SizeType>(descriptor.file_format.size()),
             allocator),
         allocator);
+    if (exact_row_count) {
+      ob_file_scan.AddMember(
+          rapidjson::StringRef(OB_EXT_K_OB_FILE_SCAN_EXACT_ROW_COUNT), true, allocator);
+    }
 
     rapidjson::Value files(rapidjson::kArrayType);
     for (const auto &file : descriptor.files) {

@@ -101,6 +101,8 @@ static const char *const OB_EXT_K_OB_FILE_SCAN_PATH      = "path";
 static const char *const OB_EXT_K_OB_FILE_SCAN_BYTE_SIZE = "byte_size";
 // Optional positive int64 file-content version. Absence retains storage stat.
 static const char *const OB_EXT_K_OB_FILE_SCAN_CACHE_VERSION = "cache_version";
+// Optional bool on ob_file_scan: true when files[].row_count is exact for native count fast path.
+static const char *const OB_EXT_K_OB_FILE_SCAN_EXACT_ROW_COUNT = "exact_row_count";
 // ob_file_scan version 2: Parquet or ORC files with at least one Paimon Bitmap32 DV.
 // Each optional DV object has path, offset, length and optional cardinality.
 static const char *const OB_EXT_K_PAIMON_DV = "paimon_deletion_vector";
