@@ -15,10 +15,20 @@
 #include "ob_ext_plugin_host.h"
 #include "ob_external_table_plugin.h"
 
+#include "arrow/api.h"
+#include "arrow/c/bridge.h"
 #include "gtest/gtest.h"
+#include "paimon/catalog/catalog.h"
+#include "paimon/commit_context.h"
+#include "paimon/defs.h"
 #include "paimon/executor.h"
+#include "paimon/file_store_commit.h"
+#include "paimon/file_store_write.h"
 #include "paimon/fs/file_system.h"
 #include "paimon/memory/memory_pool.h"
+#include "paimon/record_batch.h"
+#include "paimon/testing/utils/testharness.h"
+#include "paimon/write_context.h"
 #include "rapidjson/document.h"
 #include "rapidjson/writer.h"
 #include <cstring>
@@ -414,6 +424,18 @@ class PlanFixture : public ::testing::Test {
         const fs::path next = self.table / "schema/schema-2";
         fs::copy_file(self.table / "schema/schema-1", next);
         self.SetTableOption("scan.mode", "invalid", next);
+        std::ifstream in(next);
+        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        rapidjson::Document doc;
+        doc.Parse(text.c_str());
+        EXPECT_FALSE(doc.HasParseError());
+        if (!doc.HasParseError()) {
+          doc["id"].SetInt64(2);
+          rapidjson::StringBuffer buf;
+          rapidjson::Writer<rapidjson::StringBuffer> writer(buf);
+          doc.Accept(writer);
+          std::ofstream(next) << buf.GetString();
+        }
       }
       return file;
     };
@@ -516,7 +538,6 @@ class PlanFixture : public ::testing::Test {
     rapidjson::Document doc;
     doc.Parse(text.c_str());
     ASSERT_FALSE(doc.HasParseError());
-    if (!override_schema.empty()) { doc["id"].SetInt64(2); }
     auto& opts = doc["options"];
     auto it = opts.FindMember(key);
     if (it == opts.MemberEnd()) {
@@ -680,6 +701,158 @@ TEST_F(PlanFixture, BlockSampleForcesSdkForDvEnabledTable) {
   count_native_tasks(output, total, native);
   ASSERT_GT(total, 0u);
   EXPECT_EQ(0u, native) << output;
+}
+
+TEST(ObExtPluginHostTest, RejectsInvalidBatchSizeInReadProjection) {
+  const ObExtTablePluginApi* api = ob_ext_table_plugin_get_api(OB_EXT_TABLE_PLUGIN_ABI_VERSION);
+  ASSERT_NE(nullptr, api);
+  ObExtTableHostApi host{};
+  auto check = [&](const char* proj, int expected) {
+    ObExtTableReaderWorkerStateRef w = nullptr;
+    ObExtTableReaderScanStateRef s = nullptr;
+    ObExtTableReaderTaskStateRef t = nullptr;
+    EXPECT_EQ(expected, api->reader_create(&host, "/no-table-required", "{}", proj, &w, &s, &t))
+        << (proj ? proj : "<null>");
+    if (expected == OB_EXT_SUCCESS) {
+      ASSERT_NE(nullptr, w);
+      api->reader_close(w, s, t);
+    } else {
+      EXPECT_EQ(nullptr, w);
+    }
+  };
+  for (const char* bad : {R"({"batch_size":0})", R"({"batch_size":-1})", R"({"batch_size":"4096"})",
+                          R"({"batch_size":1.5})", R"({"batch_size":null})", R"({"batch_size":true})",
+                          R"({"batch_size":2147483648})"}) {
+    check(bad, OB_EXT_INVALID_ARGUMENT);
+  }
+  for (const char* ok : {static_cast<const char*>(nullptr), "", "{}", R"({"batch_size":1})",
+                         R"({"field_ids":null,"batch_size":4096})", R"({"field_ids":[0],"batch_size":4096})"}) {
+    check(ok, OB_EXT_SUCCESS);
+  }
+}
+
+TEST_F(PlanFixture, ReadDefaultsBatchPrecedenceAndProjectionBoundaries) {
+  // Build a 2500-row 3-col Parquet append table so 1024 vs 2048 batches and multi-col projection are observable.
+  constexpr int64_t kRows = 2500;
+  const fs::path wh = root / "pq_wh", pq_table = wh / "db.db" / "tbl";
+  fs::create_directories(wh);
+  const std::map<std::string, std::string> opts = {
+      {paimon::Options::FILE_SYSTEM, "local"}, {paimon::Options::FILE_FORMAT, "parquet"},
+      {paimon::Options::BUCKET, "1"}, {"bucket-key", "c0"}};
+  ASSERT_OK_AND_ASSIGN(auto cat, paimon::Catalog::Create(wh.string(), opts));
+  ASSERT_OK(cat->CreateDatabase("db", {}, false));
+  arrow::FieldVector fields = {arrow::field("c0", arrow::int32()),
+                               arrow::field("c1", arrow::int32()),
+                               arrow::field("c2", arrow::int32())};
+  ::ArrowSchema c_schema{};
+  ASSERT_TRUE(arrow::ExportSchema(*arrow::schema(fields), &c_schema).ok());
+  auto create_st = cat->CreateTable(paimon::Identifier("db", "tbl"), &c_schema, {}, {}, opts, false);
+  if (c_schema.release != nullptr) { c_schema.release(&c_schema); }
+  ASSERT_OK(create_st);
+
+  ASSERT_OK_AND_ASSIGN(auto wctx, paimon::WriteContextBuilder(pq_table.string(), "ut").SetOptions(opts).Finish());
+  ASSERT_OK_AND_ASSIGN(auto writer, paimon::FileStoreWrite::Create(std::move(wctx)));
+  auto col_res = arrow::MakeArrayFromScalar(arrow::Int32Scalar(0), kRows);
+  ASSERT_TRUE(col_res.ok()) << col_res.status().ToString();
+  auto arr_res = arrow::StructArray::Make({*col_res, *col_res, *col_res}, fields);
+  ASSERT_TRUE(arr_res.ok()) << arr_res.status().ToString();
+  ::ArrowArray c_arr{};
+  ASSERT_TRUE(arrow::ExportArray(**arr_res, &c_arr).ok());
+  ASSERT_OK_AND_ASSIGN(auto rb, paimon::RecordBatchBuilder(&c_arr).SetBucket(0).Finish());
+  ASSERT_OK(writer->Write(std::move(rb)));
+  ASSERT_OK_AND_ASSIGN(auto msgs, writer->PrepareCommit(false, 0));
+  ASSERT_OK(writer->Close());
+  ASSERT_OK_AND_ASSIGN(auto cctx, paimon::CommitContextBuilder(pq_table.string(), "ut").SetOptions(opts).Finish());
+  ASSERT_OK_AND_ASSIGN(auto commit, paimon::FileStoreCommit::Create(std::move(cctx)));
+  ASSERT_OK(commit->Commit(msgs, 0));
+
+  std::string plan_json;
+  ASSERT_EQ(OB_EXT_SUCCESS, Plan(pq_table.string(),
+      R"({"scan.snapshot-id":"1","ext_options":{"paimon.force-sdk-reader":true}})", plan_json));
+  rapidjson::Document plan_doc;
+  plan_doc.Parse(plan_json.c_str());
+  ASSERT_FALSE(plan_doc.HasParseError()) << plan_json;
+  ASSERT_TRUE(plan_doc.IsObject() && plan_doc.HasMember("tasks") && plan_doc["tasks"].IsArray());
+  ASSERT_EQ(1u, plan_doc["tasks"].Size());
+  const auto& t0 = plan_doc["tasks"][0];
+  ASSERT_TRUE(t0.IsObject() && t0.HasMember("row_count") && t0["row_count"].IsInt64());
+  ASSERT_EQ(kRows, t0["row_count"].GetInt64());
+  rapidjson::StringBuffer tbuf;
+  rapidjson::Writer<rapidjson::StringBuffer> tw(tbuf);
+  t0.Accept(tw);
+  const std::string task_json(tbuf.GetString(), tbuf.GetSize());
+
+  int64_t max_len = 0, rows = 0, cols = 0;
+  auto read_task = [&](const char* ropts, const char* proj) -> int {
+    max_len = rows = cols = 0;
+    ObExtTableReaderWorkerStateRef w = nullptr;
+    ObExtTableReaderScanStateRef s = nullptr;
+    ObExtTableReaderTaskStateRef t = nullptr;
+    int rc = api->reader_create(&host, pq_table.string().c_str(), ropts, proj, &w, &s, &t);
+    if (rc != OB_EXT_SUCCESS) { return rc; }
+    if ((rc = api->reader_open_scan(w, s, nullptr)) == OB_EXT_SUCCESS) {
+      if ((rc = api->reader_open_task(w, s, t, task_json.c_str(),
+                                      static_cast<int32_t>(task_json.size()), 0, 0)) == OB_EXT_SUCCESS) {
+        for (;;) {
+          ArrowArray a{}; ArrowSchema sc{};
+          rc = api->reader_next_batch(w, t, &a, &sc);
+          if (rc != OB_EXT_SUCCESS) { if (rc == 1) { rc = OB_EXT_SUCCESS; } break; }
+          max_len = std::max<int64_t>(max_len, a.length);
+          rows += a.length;
+          cols = std::max<int64_t>(cols, sc.n_children);
+          if (a.release != nullptr) { a.release(&a); }
+          if (sc.release != nullptr) { sc.release(&sc); }
+        }
+        api->reader_close_task(t);
+      }
+      api->reader_close_scan(w, s);
+    }
+    api->reader_close(w, s, t);
+    return rc;
+  };
+  auto expect_ok = [&](const char* ropts, const char* proj, int64_t exp_max, int64_t exp_cols = -1) {
+    ASSERT_EQ(OB_EXT_SUCCESS, read_task(ropts, proj)) << ropts << " " << proj;
+    EXPECT_EQ(exp_max, max_len) << ropts << " " << proj;
+    EXPECT_EQ(kRows, rows);
+    if (exp_cols >= 0) { EXPECT_EQ(exp_cols, cols); }
+  };
+
+  // 1. Floor (1024), scale-up (2048), legacy host omission, and full/unpinned/URL-only boundaries.
+  const char* pinned = R"({"catalog_context":{"schema_id":0}})";
+  expect_ok(pinned, R"({"field_ids":[0,1],"batch_size":256})", 1024, 3);  // 2 projected cols + row-kind
+  expect_ok(pinned, R"({"field_ids":[0,1],"batch_size":1024})", 1024);
+  expect_ok(pinned, R"({"field_ids":[0,1],"batch_size":2048})", 2048);
+  expect_ok(pinned, R"({"field_ids":[0,1]})", 1024);
+  expect_ok("{}", R"({"batch_size":2048})", 2048, 4);                     // 3 data cols + row-kind
+  expect_ok("{}", R"({"field_ids":null,"batch_size":2048})", 2048, 4);
+  EXPECT_EQ(OB_EXT_ERR_UNEXPECTED,
+            read_task("{}", R"({"field_ids":[],"include_file_url":true,"batch_size":2048})"));
+
+  // 2. Four-level precedence: Query Hint > Table Schema > Plugin/Host defaults > SDK defaults.
+  const fs::path s0 = pq_table / "schema/schema-0", s0_bak = root / "schema-0.orig";
+  fs::copy_file(s0, s0_bak);
+  SetTableOption("read.batch-size", "512", s0);
+  expect_ok(pinned, R"({"field_ids":[0,1],"batch_size":2048})", 512);
+  expect_ok(R"({"read.batch-size":"1280","catalog_context":{"schema_id":0}})",
+            R"({"field_ids":[0,1],"batch_size":2048})", 1280);
+  SetTableOption("parquet.read.executor.thread-count", "invalid", s0);
+  EXPECT_NE(OB_EXT_SUCCESS, read_task(pinned, R"({"field_ids":[0,1],"batch_size":2048})"));
+  expect_ok(R"({"parquet.read.executor.thread-count":"0","catalog_context":{"schema_id":0}})",
+            R"({"field_ids":[0,1],"batch_size":2048})", 512);
+
+  // 3. Fallback branch keeps its own table options; unpinned non-main branch stays untouched.
+  fs::copy_file(s0_bak, s0, fs::copy_options::overwrite_existing);
+  const fs::path fb = pq_table / "branch/branch-dev/schema/schema-0";
+  fs::create_directories(fb.parent_path());
+  fs::copy_file(s0, fb);
+  SetTableOption("read.batch-size", "invalid", fb);
+  EXPECT_NE(OB_EXT_SUCCESS,
+            read_task(R"({"scan.fallback-branch":"dev","catalog_context":{"schema_id":0}})",
+                      R"({"field_ids":[0,1],"batch_size":2048})"));
+  fs::copy_file(s0, fb, fs::copy_options::overwrite_existing);
+  expect_ok(R"({"scan.fallback-branch":"dev","catalog_context":{"schema_id":0}})",
+            R"({"field_ids":[0,1],"batch_size":2048})", 2048);
+  expect_ok(R"({"branch":"dev"})", R"({"field_ids":[0,1],"batch_size":2048})", 1024);
 }
 
 }  // namespace
