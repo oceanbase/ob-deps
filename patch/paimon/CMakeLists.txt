@@ -405,6 +405,7 @@ set(PAIMON_CORE_SRCS
     core/utils/snapshot_manager.cpp
     core/utils/tag_manager.cpp
     ob_plugin/ob_ext_scan_task_producer.cpp
+    ob_plugin/ob_ext_statistics.cpp
     ob_plugin/ob_ext_plugin.cpp
     ob_plugin/ob_ext_plugin_host.cpp
     ob_plugin/ob_ext_plugin_logger.cpp)
@@ -467,6 +468,15 @@ if(PAIMON_BUILD_TESTS)
                     ob_plugin/ob_ext_scan_task_producer_test.cpp
                     STATIC_LINK_LIBS
                     paimon_shared
+                    test_utils_static
+                    fmt
+                    ${GTEST_LINK_TOOLCHAIN})
+
+    add_paimon_test(ob_ext_statistics_test
+                    SOURCES
+                    ob_plugin/ob_ext_statistics_test.cpp
+                    STATIC_LINK_LIBS
+                    paimon_static
                     test_utils_static
                     fmt
                     ${GTEST_LINK_TOOLCHAIN})

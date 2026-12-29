@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <string>
@@ -29,6 +30,16 @@ struct ObExtTableHostApi;
 
 namespace ob_ext_paimon
 {
+
+// Statistics and scan tasks must use the same snapshot. The population plan
+// applies partition filters only, before data predicates or LIMIT.
+struct ScanStatistics
+{
+  std::shared_ptr<paimon::Plan> population;
+  int64_t snapshot_id = -1;
+  int64_t snapshot_time_us = 0;
+  std::string branch;
+};
 
 // Paimon Plan::Splits
 //          |
@@ -63,7 +74,8 @@ public:
       const ObExtTableHostApi *host,
       std::string &tasks_json,
       bool force_sdk = false,
-      bool block_sample = false);
+      bool block_sample = false,
+      const ScanStatistics &stats = {});
 };
 
 }  // namespace ob_ext_paimon

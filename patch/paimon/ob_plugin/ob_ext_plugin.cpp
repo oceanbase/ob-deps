@@ -21,6 +21,7 @@
 #include "ob_ext_plugin_host.h"
 #include "ob_ext_plugin_logger.h"
 #include "ob_ext_scan_task_producer.h"
+#include "ob_ext_statistics.h"
 #include "ob_file_url_reader.h"
 
 #include <arrow/api.h>
@@ -34,12 +35,14 @@
 #include "paimon/catalog/identifier.h"
 #include "paimon/catalog/table.h"
 #include "paimon/common/predicate/literal_converter.h"
+#include "paimon/common/utils/path_util.h"
 #include "paimon/core/core_options.h"
 #include "paimon/core/schema/schema_manager.h"
 #include "paimon/core/schema/table_schema.h"
 #include "paimon/core/snapshot.h"
 #include "paimon/core/table/source/plan_impl.h"
 #include "paimon/core/utils/branch_manager.h"
+#include "paimon/core/utils/file_store_path_factory.h"
 #include "paimon/core/utils/snapshot_manager.h"
 #include "paimon/defs.h"
 #include "paimon/memory/memory_pool.h"
@@ -58,6 +61,7 @@
 #include "paimon/table/source/table_scan.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -786,7 +790,8 @@ rapidjson::Value build_column_from_paimon(int32_t field_id, const std::string& n
 // When `snapshot_id_at_load` is set, embeds schema_id + snapshot_id inside
 // catalog_context (opaque to OB; plugin reads it back from options_json).
 int build_schema_json(const std::string& paimon_schema_json, std::string& out,
-                      const std::optional<int64_t>& snapshot_id_at_load = std::nullopt)
+                      const std::optional<int64_t>& snapshot_id_at_load = std::nullopt,
+                      const std::string& branch_at_load = "")
 {
   rapidjson::Document pdoc;
   pdoc.Parse(paimon_schema_json.c_str(), paimon_schema_json.size());
@@ -841,6 +846,10 @@ int build_schema_json(const std::string& paimon_schema_json, std::string& out,
   if (snapshot_id_at_load.has_value()) {
     catalog_ctx.AddMember(rapidjson::StringRef(kCatalogCtxSnapshotId),
                            rapidjson::Value(snapshot_id_at_load.value()), al);
+    if (!branch_at_load.empty()) {
+      catalog_ctx.AddMember("branch", rapidjson::Value(branch_at_load.data(),
+                            branch_at_load.size(), al), al);
+    }
     has_catalog_ctx = true;
   }
   if (has_catalog_ctx) {
@@ -1516,6 +1525,8 @@ struct PlanPinState {
   int64_t schema_id = -1;
   std::shared_ptr<paimon::TableSchema> schema;
   bool use_pinned_empty_scan = false;
+  int64_t snapshot_time_us = 0;
+  std::string branch;
 };
 
 int read_schema_at_latest_snapshot(const std::shared_ptr<paimon::FileSystem>& fs,
@@ -1588,12 +1599,16 @@ int pin_plan_to_latest_snapshot(const std::shared_ptr<paimon::FileSystem>& fs,
   // Pin scan to the current latest snapshot so plan/execute read one snapshot.
   const std::string branch = paimon::BranchManager::NormalizeBranch(
       options.count(paimon::Options::BRANCH) > 0 ? options[paimon::Options::BRANCH] : "");
+  pin.branch = branch;
   paimon::SnapshotManager snapshot_manager(fs, table_uri, branch);
   auto snap_ret = snapshot_manager.LatestSnapshot();
   if (!snap_ret.ok()) {
     ret = OBEXT_FAIL_STATUS(snap_ret.status(), host, "plan_create: LatestSnapshot");
   } else if (snap_ret.value().has_value()) {
     const paimon::Snapshot& snap = snap_ret.value().value();
+    if (snap.TimeMillis() >= 0 && snap.TimeMillis() <= INT64_MAX / 1000) {
+      pin.snapshot_time_us = snap.TimeMillis() * 1000;
+    }
     pin.snapshot_id = snap.Id();
     pin.schema_id = snap.SchemaId();
     options[paimon::Options::SCAN_SNAPSHOT_ID] = std::to_string(snap.Id());
@@ -1977,7 +1992,8 @@ void close_reader_task(ObExtTableReaderTaskState *task)
 extern "C" {
 
 static const char* obext_plugin_name(void) { return "Paimon C++ plugin"; }
-static const char* obext_plugin_version(void) { return "0.2.0"; }
+// 插件版本与 deps_compat.yml 中的 paimon_cpp 对齐，独立于 SDK 和公共 ABI。
+static const char* obext_plugin_version(void) { return "0.1.6"; }
 static const char* obext_format_name(void) { return "PAIMON"; }
 
 static int obext_recognize_table(const char* table_uri, const char* recognize_json,
@@ -2033,7 +2049,10 @@ static int obext_load_schema(const char* table_uri, const char* options_json,
       if (OB_EXT_SUCC(ret) &&
           OB_EXT_SUCCESS != (ret = build_schema_json(
                                  paimon_schema_json, json,
-                                 got_schema ? snapshot_id_at_load : std::nullopt))) {
+                                 got_schema ? snapshot_id_at_load : std::nullopt,
+                                 got_schema ? paimon::BranchManager::NormalizeBranch(
+                                     options.count(paimon::Options::BRANCH) > 0
+                                         ? options.at(paimon::Options::BRANCH) : "") : ""))) {
         OBEXT_LOG_WARN(host, "load_schema: build schema json failed, ret=%d", ret);
       }
       if (OB_EXT_SUCC(ret)) {
@@ -2109,6 +2128,7 @@ static int obext_plan_create(const char* table_uri, const char* options_json,
       std::shared_ptr<paimon::Predicate> exact_partition_range_predicate;
       bool force_sdk = false;
       bool block_sample = false;
+      ob_ext_paimon::ScanStatistics stats;
 
       if (OB_EXT_SUCCESS
           != (ret = parse_options_json(options_json, options, host, &force_sdk, &block_sample))) {
@@ -2143,11 +2163,26 @@ static int obext_plan_create(const char* table_uri, const char* options_json,
               partition_filter_json, pin.schema, pin.schema->PartitionKeys(),
               exact_partition_range_predicate);
         }
+        // Plan partition-only population before data predicates or LIMIT so
+        // plan_summary reports the full partition row/column statistics.
+        if (!is_empty_json(predicate_json) || limit >= 0) {
+          paimon::ScanContextBuilder population(table_uri);
+          population.SetOptions(options).WithMemoryPool(pool).WithExecutor(executor).WithFileSystem(fs);
+          if (partition_filter_applied) {
+            population.SetPartitionFilter(partition_filters);
+          }
+          if (exact_partition_range_predicate) {
+            population.SetPredicate(exact_partition_range_predicate);
+          }
+          ret = create_scan_plan(population, host, pin.use_pinned_empty_scan, stats.population);
+        }
         bool exact_partition_range_applied = false;
-        ret = apply_plan_scan_predicate(builder, predicate_json,
-                                        fs, table_uri, pin.schema,
-                                        exact_partition_range_predicate, host,
-                                        exact_partition_range_applied);
+        if (OB_EXT_SUCC(ret)) {
+          ret = apply_plan_scan_predicate(builder, predicate_json,
+                                          fs, table_uri, pin.schema,
+                                          exact_partition_range_predicate, host,
+                                          exact_partition_range_applied);
+        }
         partition_filter_applied |= exact_partition_range_applied;
         if (OB_EXT_SUCC(ret)) {
           ret = create_scan_plan(builder, host, pin.use_pinned_empty_scan, plan);
@@ -2155,9 +2190,15 @@ static int obext_plan_create(const char* table_uri, const char* options_json,
       }
       if (OB_EXT_SUCC(ret)) {
         std::string tasks_json;
+        if (!stats.population) {
+          stats.population = plan;
+        }
+        stats.snapshot_id = pin.snapshot_id.value_or(-1);
+        stats.snapshot_time_us = pin.snapshot_time_us;
+        stats.branch = pin.branch;
         ret = ob_ext_paimon::ScanTaskProducer::Produce(
             plan, pool, pin.schema, options, partition_filter_applied, host, tasks_json, force_sdk,
-            block_sample);
+            block_sample, stats);
         if (OB_EXT_SUCC(ret)) {
           ret = copy_string_to_host(host, tasks_json, out_tasks_json, out_len);
         }
@@ -2165,6 +2206,215 @@ static int obext_plan_create(const char* table_uri, const char* options_json,
     } catch (...) {
       ret = OBEXT_FAIL_EXCEPTION(host, "plan_create");
     }
+  }
+  return ret;
+}
+
+// SDK 0.3 的统计请求和快照文件名都来自外部，只允许表目录内的单个路径分量。
+static bool valid_statistics_name(const std::string &name)
+{
+  bool valid = name.find_first_not_of(' ') != std::string::npos && name != "." && name != "..";
+  for (unsigned char c : name) {
+    if (c == '/' || c == '\\' || std::iscntrl(c)) {
+      valid = false;
+      break;
+    }
+  }
+  return valid;
+}
+
+static int read_statistics_file(const std::shared_ptr<paimon::FileSystem> &fs,
+                                const char *table_uri, const std::string &name,
+                                const ObExtTableHostApi *host, ob_ext_paimon::StatisticsFile &stats)
+{
+  int ret = OB_EXT_SUCCESS;
+  if (!valid_statistics_name(name)) {
+    ret = OB_EXT_INVALID_DATA;
+  } else {
+    const std::string path = paimon::PathUtil::JoinPath(
+        paimon::FileStorePathFactory::StatisticsPath(table_uri), name);
+    auto status = fs->GetFileStatus(path);
+    if (!status.ok()) {
+      ret = OBEXT_FAIL_STATUS(status.status(), host, "statistics: stat file");
+    } else if (status.value() == nullptr || status.value()->IsDir() || status.value()->GetLen() <= 0
+               || status.value()->GetLen() > 16 * 1024 * 1024) {
+      ret = OB_EXT_INVALID_DATA;
+    } else {
+      std::string file_json;
+      auto read_status = fs->ReadFile(path, &file_json);
+      if (!read_status.ok()) {
+        ret = OBEXT_FAIL_STATUS(read_status, host, "statistics: read file");
+      } else {
+        ret = ob_ext_paimon::DecodeStatisticsFile(file_json, stats);
+      }
+    }
+  }
+  return ret;
+}
+
+// Walk only the scan branch, starting at the pinned snapshot. A statistics
+// file may be inherited from an older snapshot or absent on later commits.
+static int find_latest_statistics(const std::shared_ptr<paimon::FileSystem> &fs,
+                                  const char *table_uri, const std::string &branch,
+                                  int64_t target_id, int64_t schema_id, const ObExtTableHostApi *host,
+                                  ob_ext_paimon::StatisticsFile &stats)
+{
+  int ret = OB_EXT_SUCCESS;
+  paimon::SnapshotManager manager(fs, table_uri, branch);
+  bool found = false;
+  bool estimate_only = false;
+  int64_t newer_rows = -1;
+  for (int64_t id = target_id; OB_EXT_SUCC(ret) && id >= paimon::Snapshot::FIRST_SNAPSHOT_ID; --id) {
+    auto result = manager.LoadSnapshot(id);
+    if (!result.ok()) {
+      if (found) {
+        // The branch still references the statistics, but the original snapshot expired.
+        estimate_only = true;
+      } else {
+        ret = OBEXT_FAIL_STATUS(result.status(), host, "statistics: load snapshot");
+      }
+      break;
+    }
+    const auto &snapshot = result.value();
+    if (snapshot.Id() != id || snapshot.SchemaId() != schema_id) {
+      ret = OB_EXT_OLD_SCHEMA_VERSION;
+      break;
+    }
+    if (!found && snapshot.Statistics().has_value()) {
+      ret = read_statistics_file(fs, table_uri, *snapshot.Statistics(), host, stats);
+      if (OB_EXT_SUCC(ret) && (stats.schema_id != schema_id || stats.snapshot_id > id
+                              || stats.snapshot_id < paimon::Snapshot::FIRST_SNAPSHOT_ID)) {
+        ret = OB_EXT_NOT_SUPPORTED;
+      }
+      if (!OB_EXT_SUCC(ret)) {
+        break;
+      }
+      found = true;
+    }
+    const int64_t rows = snapshot.TotalRecordCount();
+    if (rows < 0 || (newer_rows >= 0 && newer_rows != rows)) {
+      estimate_only = true;
+    }
+    if (found && stats.snapshot_id == id) {
+      if (rows >= 0 && stats.row_count > rows) {
+        ret = OB_EXT_INVALID_DATA;
+      }
+      break;
+    }
+    // Even a zero-delta overwrite or compaction can change the key distribution.
+    if (!(snapshot.GetCommitKind() == paimon::Snapshot::CommitKind::Analyze())
+        || snapshot.DeltaRecordCount() != 0) {
+      estimate_only = true;
+    }
+    if (found && estimate_only) {
+      break;
+    }
+    newer_rows = rows;
+  }
+  if (OB_EXT_SUCC(ret)) {
+    if (!found) {
+      ret = OB_EXT_ENTRY_NOT_EXIST;
+    } else {
+      stats.estimate_only = estimate_only;
+    }
+  }
+  return ret;
+}
+
+static int load_verified_statistics(const std::shared_ptr<paimon::FileSystem> &fs,
+                                    const char *table_uri, const char *options_json,
+                                    const ObExtTableHostApi *host, std::string &output)
+{
+  int ret = OB_EXT_SUCCESS;
+  output.clear();
+  rapidjson::Document options;
+  options.Parse(options_json);
+  rapidjson::Value *context = nullptr;
+  int64_t target_id = -1;
+  int64_t schema_id = -1;
+  std::string branch;
+  if (options.HasParseError() || !options.IsObject()
+      || !options.HasMember(OB_EXT_K_STAT_VERSION)
+      || !options[OB_EXT_K_STAT_VERSION].IsInt() || options[OB_EXT_K_STAT_VERSION].GetInt() != 1
+      || !options.HasMember(OB_EXT_K_CATALOG_CONTEXT)
+      || !options[OB_EXT_K_CATALOG_CONTEXT].IsObject()) {
+    ret = OB_EXT_INVALID_ARGUMENT;
+  } else {
+    context = &options[OB_EXT_K_CATALOG_CONTEXT];
+    if (!context->HasMember(kCatalogCtxSnapshotId) || !(*context)[kCatalogCtxSnapshotId].IsInt64()
+        || !context->HasMember(kCatalogCtxSchemaId) || !(*context)[kCatalogCtxSchemaId].IsInt64()
+        || !context->HasMember("branch") || !(*context)["branch"].IsString()) {
+      ret = OB_EXT_INVALID_ARGUMENT;
+    } else {
+      target_id = (*context)[kCatalogCtxSnapshotId].GetInt64();
+      schema_id = (*context)[kCatalogCtxSchemaId].GetInt64();
+      branch.assign((*context)["branch"].GetString(), (*context)["branch"].GetStringLength());
+      if (target_id < paimon::Snapshot::FIRST_SNAPSHOT_ID || schema_id < 0
+          || !valid_statistics_name(branch)) {
+        ret = OB_EXT_INVALID_ARGUMENT;
+      }
+    }
+  }
+  ob_ext_paimon::StatisticsFile stats;
+  if (OB_EXT_SUCC(ret)) {
+    ret = find_latest_statistics(fs, table_uri, branch, target_id, schema_id, host, stats);
+  }
+  if (OB_EXT_SUCC(ret)) {
+    paimon::SchemaManager schema_manager(fs, table_uri, branch);
+    auto schema_result = schema_manager.ReadSchema(schema_id);
+    if (!schema_result.ok()) {
+      ret = OBEXT_FAIL_STATUS(schema_result.status(), host, "statistics: read pinned schema");
+    } else {
+      auto schema_json = schema_result.value()->GetJsonSchema();
+      std::string neutral_schema;
+      if (!schema_json.ok()) {
+        ret = OBEXT_FAIL_STATUS(schema_json.status(), host, "statistics: encode pinned schema");
+      } else if (OB_EXT_SUCCESS != (ret = build_schema_json(schema_json.value(), neutral_schema))) {
+        OBEXT_LOG_WARN(host, "statistics: invalid pinned schema, ret=%d", ret);
+      } else {
+        if (stats.estimate_only) {
+          // Report the data version that was analyzed. The scan pin remains unchanged.
+          (*context)[kCatalogCtxSnapshotId].SetInt64(stats.snapshot_id);
+        }
+        rapidjson::StringBuffer buffer;
+        rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+        context->Accept(writer);
+        ret = ob_ext_paimon::BuildStatisticsJson(
+            stats, neutral_schema, std::string(buffer.GetString(), buffer.GetSize()), output);
+      }
+    }
+  }
+  return ret;
+}
+
+static int obext_fetch_statistics(const char *table_uri, const char *options_json,
+                                   const char *partition_filter_json, char **out_stats_json,
+                                   int32_t *out_len, const ObExtTableHostApi *host)
+{
+  ob_ext_paimon::CurrentHost::Scope host_scope(host);
+  int ret = OB_EXT_SUCCESS;
+  if (out_stats_json != nullptr) { *out_stats_json = nullptr; }
+  if (out_len != nullptr) { *out_len = 0; }
+  if (table_uri == nullptr || options_json == nullptr || host == nullptr
+      || out_stats_json == nullptr || out_len == nullptr) {
+    ret = OB_EXT_INVALID_ARGUMENT;
+  } else if (!is_empty_json(partition_filter_json)) {
+    ret = OB_EXT_NOT_SUPPORTED;
+  } else {
+    try {
+      auto executor = ob_ext_paimon::make_executor(host);
+      auto fs = ob_ext_paimon::make_file_system(host, executor);
+      std::string output;
+      ret = load_verified_statistics(fs, table_uri, options_json, host, output);
+      if (OB_EXT_SUCC(ret)) {
+        ret = copy_string_to_host(host, output, out_stats_json, out_len);
+      }
+    } catch (...) {
+      ret = OBEXT_FAIL_EXCEPTION(host, "fetch_statistics");
+    }
+  }
+  if (!OB_EXT_SUCC(ret)) {
+    OBEXT_LOG_INFO(host, "fetch_statistics: unavailable, ret=%d", ret);
   }
   return ret;
 }
@@ -2443,7 +2693,7 @@ static void obext_tasks_destroy(char* tasks_json, int32_t len,
   }
 }
 
-[[maybe_unused]] static void obext_stats_destroy(char* stats_json, int32_t len,
+static void obext_stats_destroy(char* stats_json, int32_t len,
                                 const ObExtTableHostApi* host)
 {
   if (stats_json != nullptr && host != nullptr && host->mem.mem_free != nullptr) {
@@ -2475,8 +2725,8 @@ void fill_api(ObExtTablePluginApi& a)
   a.reader_close = obext_reader_close;
   a.schema_destroy = obext_schema_destroy;
   a.tasks_destroy = obext_tasks_destroy;
-  a.fetch_statistics = nullptr;
-  a.stats_destroy = nullptr;  // no stats emitted yet; no buffer to release
+  a.fetch_statistics = obext_fetch_statistics;
+  a.stats_destroy = obext_stats_destroy;
   a.recognize_table = obext_recognize_table;
 }
 
