@@ -208,7 +208,9 @@ extern "C" {
 // require a bump. The plugin returns NULL for a mismatched version.
 // v3: predicate expr nodes require polarity-safe rejection of unknown leaves;
 // older v2 plugins can prune incorrectly under NOT when a child is unsupported.
-#define OB_EXT_TABLE_PLUGIN_ABI_VERSION 3
+// v4: Paimon statistics requests require scan summaries and statistics
+// callbacks. A v3 plugin can silently ignore these requests.
+#define OB_EXT_TABLE_PLUGIN_ABI_VERSION 4
 
 // =============================================================================
 // The PROTOCOL plane lives in ob_external_table_protocol.h (included by bare
@@ -306,8 +308,6 @@ struct ObExtTablePluginApi {
   void (*deinit)(void); // optional (may be NULL)
 
   // ---- format recognition (catalog) ----
-  // This ABI has not crossed a release boundary yet; bump ABI_VERSION only on
-  // incompatible vtable layout changes.
   // Decide whether this plugin owns the table described by `recognize_json`
   // (see OB_EXT_K_CATALOG_TYPE / OB_EXT_K_DIRS / OB_EXT_K_OUTPUT_FORMAT).
   // `table_uri` is the table root when known; may be "" for HMS-only probes.

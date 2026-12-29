@@ -7,7 +7,7 @@ PROJECT_DIR=${1:-"$ROOT_DIR"}
 PROJECT_NAME=${2:-"devdeps-paimon-cpp"}
 # 第 3、4 个参数用于平台 RPM 包版本和发布号，通过环境变量传给 spec。
 # 例如发布 devdeps-paimon-cpp-0.1.5-12026090821…rpm，内部仍使用 SDK 0.3.0。
-export OB_PAIMON_PLUGIN_VERSION=${3:-"0.3.0"}
+export OB_PAIMON_PLUGIN_VERSION=${3:-"0.1.6"}
 export OB_PAIMON_PLUGIN_RELEASE=${4:-"2"}
 
 # SDK 源码版本独立固定；升级时需同步更新下方源码校验值。

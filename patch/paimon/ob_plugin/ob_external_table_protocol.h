@@ -156,4 +156,37 @@ static const char *const OB_EXT_K_OUTPUT_FORMAT = "output_format";  // hms: sd.o
 static const char *const OB_EXT_K_EXT_OPTIONS  = "ext_options";
 static const char *const OB_EXT_K_BLOCK_SAMPLE = "block_sample";
 
+// Optional plan_create summary. Logical counts and total_file_count describe
+// the partition-only scan, before data predicates; retained_* describe the
+// actual tasks after data-file pruning. Counts are non-negative JSON integers.
+// An absent summary means unknown, not an empty table.
+static const char *const OB_EXT_K_STAT_VERSION = "version";
+static const char *const OB_EXT_K_STAT_SCOPE = "scope";
+static const char *const OB_EXT_K_STAT_SOURCE = "source";
+// The plugin verifies table, branch and schema compatibility. Historical
+// statistics can estimate column metrics but cannot describe current rows or bounds.
+static const char *const OB_EXT_K_STAT_ESTIMATE_ONLY = "estimate_only";
+static const char *const OB_EXT_K_STAT_NULL_COUNT = "null_count";
+static const char *const OB_EXT_K_STAT_NUM_DISTINCT = "num_distinct";
+static const char *const OB_EXT_K_STAT_NDV_IS_APPROXIMATE = "ndv_is_approximate";
+
+static const char *const OB_EXT_K_PLAN_SUMMARY = "plan_summary";
+static const char *const OB_EXT_K_SNAPSHOT_ID = "snapshot_id";
+static const char *const OB_EXT_K_EXACT_MERGED_ROWS = "exact_merged_rows";
+static const char *const OB_EXT_K_UNMERGED_RAW_ROWS = "unmerged_raw_rows";
+static const char *const OB_EXT_K_TOTAL_FILE_COUNT = "total_file_count";
+static const char *const OB_EXT_K_EST_SAMPLE_BLOCKS = "est_sample_blocks";
+static const char *const OB_EXT_K_RETAINED_FILE_COUNT = "retained_file_count";
+static const char *const OB_EXT_K_RETAINED_TOTAL_BYTES = "retained_total_bytes";
+static const char *const OB_EXT_K_IS_PK_TABLE = "is_pk_table";
+static const char *const OB_EXT_K_IS_NATIVE_DIRECT_READ = "is_native_direct_read";
+static const char *const OB_EXT_K_SUPPORTS_FILE_SAMPLE = "supports_file_sample";
+static const char *const OB_EXT_K_SUPPORTS_BLOCK_SAMPLE = "supports_block_sample";
+static const char *const OB_EXT_K_SUPPORTS_FAST_SAMPLE = "supports_fast_sample";
+static const char *const OB_EXT_K_SUPPORTS_ROW_SAMPLE = "supports_row_sample";
+static const char *const OB_EXT_K_SUPPORTS_LIMIT_PUSHDOWN = "supports_limit_pushdown";
+static const char *const OB_EXT_K_SAMPLE_BLOCK_PERCENT = "sample_block_percent";
+static const char *const OB_EXT_K_SAMPLE_SEED = "sample_seed";
+static const char *const OB_EXT_K_PLUGIN_SAMPLED = "plugin_sampled";
+
 #endif  // OB_EXTERNAL_TABLE_PROTOCOL_H

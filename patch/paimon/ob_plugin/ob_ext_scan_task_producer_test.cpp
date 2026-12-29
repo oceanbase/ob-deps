@@ -1348,5 +1348,153 @@ TEST(ObExtScanTaskProducerTest, RejectsInvalidDeletionVectorMetadataPerSplit)
   }
 }
 
+TEST(ObExtScanTaskProducerTest, PopulationPrecedesPruning)
+{
+  auto schema_result = paimon::TableSchema::Create(
+      0, arrow::schema({arrow::field("id", arrow::int64())}), {}, {}, {});
+  ASSERT_TRUE(schema_result.ok());
+  std::shared_ptr<paimon::TableSchema> schema(std::move(schema_result).value());
+  auto a = paimon::DataFileMeta::ForAppend(
+      "first.parquet", 100, 10, paimon::SimpleStats::EmptyStats(), 0, 0, 0,
+      paimon::FileSource::Append(), std::nullopt, std::nullopt, std::nullopt, std::nullopt).value();
+  auto b = paimon::DataFileMeta::ForAppend(
+      "second.parquet", 200, 20, paimon::SimpleStats::EmptyStats(), 0, 0, 0,
+      paimon::FileSource::Append(), std::nullopt, std::nullopt, std::nullopt, std::nullopt).value();
+  a->delete_row_count = 0;
+  b->delete_row_count = 0;
+  auto first = paimon::DataSplitImpl::Builder(paimon::BinaryRow::EmptyRow(), 0, "file:///bucket-0", {a})
+      .WithSnapshot(7).RawConvertible(true).Build().value();
+  auto second = paimon::DataSplitImpl::Builder(paimon::BinaryRow::EmptyRow(), 0, "file:///bucket-0", {b})
+      .WithSnapshot(7).RawConvertible(true).Build().value();
+  auto full = std::make_shared<paimon::PlanImpl>(
+      std::optional<int64_t>(7), std::vector<std::shared_ptr<paimon::Split>>{first, second});
+  auto pruned = std::make_shared<paimon::PlanImpl>(
+      std::optional<int64_t>(7), std::vector<std::shared_ptr<paimon::Split>>{second});
+  ObExtTableHostApi host{};
+  ScanStatistics stats;
+  stats.population = full;
+  stats.snapshot_id = 7;
+  stats.snapshot_time_us = 1700000000000LL;
+  stats.branch = "main";
+  std::string json;
+  rapidjson::Document result;
+  ASSERT_EQ(OB_EXT_SUCCESS, ScanTaskProducer::Produce(pruned, paimon::GetDefaultPool(), schema, {},
+      false, &host, json, false, false, stats));
+  result.Parse(json.c_str());
+  ASSERT_FALSE(result.HasParseError());
+  const auto &summary = result[OB_EXT_K_PLAN_SUMMARY];
+  EXPECT_EQ(7, summary[OB_EXT_K_SNAPSHOT_ID].GetInt64());
+  EXPECT_EQ(1700000000000LL, summary["snapshot_time_us"].GetInt64());
+  EXPECT_EQ(2, summary[OB_EXT_K_TOTAL_FILE_COUNT].GetInt64());
+  EXPECT_EQ(30, summary[OB_EXT_K_EXACT_MERGED_ROWS].GetInt64());
+  EXPECT_EQ(0, summary[OB_EXT_K_UNMERGED_RAW_ROWS].GetInt64());
+  EXPECT_EQ(300, summary["partition_total_bytes"].GetInt64());
+  EXPECT_EQ(1, summary[OB_EXT_K_RETAINED_FILE_COUNT].GetInt64());
+  EXPECT_EQ(200, summary[OB_EXT_K_RETAINED_TOTAL_BYTES].GetInt64());
+  EXPECT_FALSE(summary[OB_EXT_K_IS_PK_TABLE].GetBool());
+  EXPECT_TRUE(summary[OB_EXT_K_IS_NATIVE_DIRECT_READ].GetBool());
+  EXPECT_FALSE(summary[OB_EXT_K_PLUGIN_SAMPLED].GetBool());
+  EXPECT_EQ(7, result[OB_EXT_K_CATALOG_CONTEXT]["snapshot_id"].GetInt64());
+  EXPECT_STREQ("main", result[OB_EXT_K_CATALOG_CONTEXT]["branch"].GetString());
+
+  stats.snapshot_id = 8;
+  EXPECT_EQ(OB_EXT_INVALID_DATA, ScanTaskProducer::Produce(full, paimon::GetDefaultPool(), schema, {},
+      false, &host, json, false, false, stats));
+  EXPECT_TRUE(json.empty());
+}
+
+TEST(ObExtScanTaskProducerTest, ManifestColumnsEmitNullCountAndNumericBounds)
+{
+  auto pool = paimon::GetDefaultPool();
+  auto schema_result = paimon::TableSchema::Create(
+      0, arrow::schema({arrow::field("id", arrow::int64()), arrow::field("name", arrow::utf8())}),
+      {}, {}, {});
+  ASSERT_TRUE(schema_result.ok());
+  std::shared_ptr<paimon::TableSchema> schema(std::move(schema_result).value());
+
+  auto make_stats = [&](std::optional<int64_t> min_id, std::optional<int64_t> max_id,
+                        int64_t id_nulls, int64_t name_nulls) {
+    paimon::BinaryRow lo(2), hi(2);
+    paimon::BinaryRowWriter lo_w(&lo, 0, pool.get());
+    paimon::BinaryRowWriter hi_w(&hi, 0, pool.get());
+    if (min_id.has_value()) { lo_w.WriteLong(0, *min_id); } else { lo_w.SetNullAt(0); }
+    if (max_id.has_value()) { hi_w.WriteLong(0, *max_id); } else { hi_w.SetNullAt(0); }
+    lo_w.WriteString(1, paimon::BinaryString::FromString("a", pool.get()));
+    hi_w.WriteString(1, paimon::BinaryString::FromString("z", pool.get()));
+    lo_w.Complete();
+    hi_w.Complete();
+    return paimon::SimpleStats(
+        lo, hi, paimon::BinaryArray::FromLongArray({id_nulls, name_nulls}, pool.get()));
+  };
+
+  auto f1 = paimon::DataFileMeta::ForAppend(
+      "f1.parquet", 100, 10, make_stats(10, 50, 2, 4), 0, 0, 0,
+      paimon::FileSource::Append(), std::nullopt, std::nullopt, std::nullopt, std::nullopt).value();
+  auto f2 = paimon::DataFileMeta::ForAppend(
+      "f2.parquet", 120, 5, make_stats(std::nullopt, std::nullopt, 5, 1), 0, 0, 0,
+      paimon::FileSource::Append(), std::nullopt, std::nullopt, std::nullopt, std::nullopt).value();
+  f1->delete_row_count = 0;
+  f2->delete_row_count = 0;
+  auto split = paimon::DataSplitImpl::Builder(paimon::BinaryRow::EmptyRow(), 0, "file:///bucket-0", {f1, f2})
+      .WithSnapshot(3).RawConvertible(true).Build().value();
+  auto plan = std::make_shared<paimon::PlanImpl>(
+      std::optional<int64_t>(3), std::vector<std::shared_ptr<paimon::Split>>{split});
+  ObExtTableHostApi host{};
+  ScanStatistics stats;
+  stats.population = plan;
+  stats.snapshot_id = 3;
+  stats.branch = "main";
+  std::string json;
+  ASSERT_EQ(OB_EXT_SUCCESS, ScanTaskProducer::Produce(
+      plan, pool, schema, {}, false, &host, json, false, false, stats));
+  rapidjson::Document result;
+  result.Parse(json.c_str());
+  ASSERT_FALSE(result.HasParseError());
+  const auto &summary = result[OB_EXT_K_PLAN_SUMMARY];
+  EXPECT_EQ(15, summary[OB_EXT_K_EXACT_MERGED_ROWS].GetInt64());
+  ASSERT_TRUE(summary.HasMember("manifest_columns"));
+  const auto &cols = summary["manifest_columns"];
+  ASSERT_EQ(2U, cols.Size());
+  EXPECT_EQ(0, cols[0]["field_id"].GetInt());
+  EXPECT_EQ(7, cols[0]["null_count"].GetInt64());
+  EXPECT_STREQ("10", cols[0]["min"].GetString());
+  EXPECT_STREQ("50", cols[0]["max"].GetString());
+  EXPECT_EQ(1, cols[1]["field_id"].GetInt());
+  EXPECT_EQ(5, cols[1]["null_count"].GetInt64());
+  EXPECT_FALSE(cols[1].HasMember("min"));
+  EXPECT_FALSE(cols[1].HasMember("max"));
+}
+
+TEST(ObExtScanTaskProducerTest, PrimaryKeyTableEmitsUniqueNonnullAndSkipsManifestColumns)
+{
+  auto schema_result = paimon::TableSchema::Create(
+      0, arrow::schema({arrow::field("id", arrow::int64(), false)}), {}, {"id"}, {});
+  ASSERT_TRUE(schema_result.ok());
+  std::shared_ptr<paimon::TableSchema> schema(std::move(schema_result).value());
+  auto file = paimon::DataFileMeta::ForAppend(
+      "pk.parquet", 150, 15, paimon::SimpleStats::EmptyStats(), 0, 0, 0,
+      paimon::FileSource::Append(), std::nullopt, std::nullopt, std::nullopt, std::nullopt).value();
+  file->delete_row_count = 0;
+  auto split = paimon::DataSplitImpl::Builder(paimon::BinaryRow::EmptyRow(), 0, "file:///bucket-0", {file})
+      .WithSnapshot(5).RawConvertible(false).Build().value();
+  auto plan = std::make_shared<paimon::PlanImpl>(
+      std::optional<int64_t>(5), std::vector<std::shared_ptr<paimon::Split>>{split});
+  ObExtTableHostApi host{};
+  ScanStatistics stats;
+  stats.population = plan;
+  stats.snapshot_id = 5;
+  stats.branch = "main";
+  std::string json;
+  ASSERT_EQ(OB_EXT_SUCCESS, ScanTaskProducer::Produce(
+      plan, paimon::GetDefaultPool(), schema, {}, false, &host, json, false, false, stats));
+  rapidjson::Document result;
+  result.Parse(json.c_str());
+  ASSERT_FALSE(result.HasParseError());
+  const auto &summary = result[OB_EXT_K_PLAN_SUMMARY];
+  EXPECT_TRUE(summary[OB_EXT_K_IS_PK_TABLE].GetBool());
+  EXPECT_EQ(0, summary["unique_nonnull_field_id"].GetInt64());
+  EXPECT_FALSE(summary.HasMember("manifest_columns"));
+}
+
 }  // namespace
 }  // namespace ob_ext_paimon
