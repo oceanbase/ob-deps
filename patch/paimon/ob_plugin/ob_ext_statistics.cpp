@@ -1,6 +1,9 @@
 // Copyright 2026-present Alibaba Inc.
 // SPDX-License-Identifier: Apache-2.0
 #include "ob_ext_statistics.h"
+#include "arrow/type.h"
+#include "paimon/common/utils/string_utils.h"
+#include "paimon/core/casting/date_to_string_cast_executor.h"
 #include "paimon/ob_external_table_plugin.h"
 
 #include <limits>
@@ -27,6 +30,25 @@ bool IntegerMember(const rapidjson::Value &object, const char *key, int64_t &res
   if (object.IsObject()) {
     const auto value = object.FindMember(key);
     ret = value != object.MemberEnd() && NonnegativeInteger(value->value, result);
+  }
+  return ret;
+}
+
+// Paimon ColStats stores DATE as signed epoch days. The host casts bounds
+// from SQL text. Accept canonical ISO dates too, but never partial parses.
+bool FormatDateBound(const std::string &value, std::string &formatted)
+{
+  bool ret = false;
+  constexpr int32_t kFirstDay = -719162;  // 0001-01-01
+  constexpr int32_t kLastDay = 2932896;   // 9999-12-31
+  const auto days = paimon::StringUtils::StringToDate(value);
+  if (days.ok() && days.value() >= kFirstDay && days.value() <= kLastDay) {
+    auto text = paimon::DateToStringCastExecutor().Cast(
+        paimon::Literal(paimon::FieldType::DATE, days.value()), arrow::utf8());
+    if (text.ok()) {
+      formatted = text.value().GetValue<std::string>();
+      ret = value == formatted || value == std::to_string(days.value());
+    }
   }
   return ret;
 }
@@ -144,8 +166,15 @@ int BuildStatisticsJson(const StatisticsFile &stats, const std::string &neutral_
           if (source.avg_len >= 0) { column.AddMember("avg_len", source.avg_len, allocator); }
           if (source.max_len >= 0) { column.AddMember("max_len", source.max_len, allocator); }
           if (!stats.estimate_only && !source.minimum.empty() && !source.maximum.empty()) {
-            column.AddMember("min", rapidjson::Value(source.minimum.data(), source.minimum.size(), allocator), allocator);
-            column.AddMember("max", rapidjson::Value(source.maximum.data(), source.maximum.size(), allocator), allocator);
+            const bool date = type->second == "DATE";
+            std::string min_date, max_date;
+            if (!date || (FormatDateBound(source.minimum, min_date)
+                          && FormatDateBound(source.maximum, max_date) && min_date <= max_date)) {
+              const auto &lo = date ? min_date : source.minimum;
+              const auto &hi = date ? max_date : source.maximum;
+              column.AddMember("min", rapidjson::Value(lo.data(), lo.size(), allocator), allocator);
+              column.AddMember("max", rapidjson::Value(hi.data(), hi.size(), allocator), allocator);
+            }
           }
           columns.PushBack(column, allocator);
         }
