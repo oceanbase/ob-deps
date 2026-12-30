@@ -282,6 +282,86 @@ TEST(ObExtStatisticsTest, CallbackReadsPinnedSnapshotThroughHostIoAndReleasesBuf
   EXPECT_EQ(1, fixture.allocations);
 }
 
+TEST(ObExtStatisticsTest, CallbackConvertsDateBoundsFromPaimonStatistics)
+{
+  StatisticsHost fixture;
+  fixture.files[fixture.uri + "/schema/schema-0"] = R"({"version":3,"id":0,"fields":[
+    {"id":0,"name":"id","type":"BIGINT"},{"id":1,"name":"ship_date","type":"DATE"}],
+    "highestFieldId":1,"partitionKeys":[],"primaryKeys":[],
+    "options":{"bucket":"-1","file.format":"parquet"},"timeMillis":1})";
+  fixture.files[fixture.uri + "/statistics/stat-fixture"] =
+      R"({"snapshotId":1,"schemaId":0,"mergedRecordCount":8,"colStats":{
+        "old_name":{"colId":1,"distinctCount":3,"min":"8036","max":"10561","nullCount":2},
+        "id":{"colId":0,"min":"8036","max":"10561"}}})";
+  std::string output;
+  ASSERT_EQ(OB_EXT_SUCCESS, fixture.Fetch(nullptr, output));
+  rapidjson::Document doc;
+  doc.Parse(output.data(), output.size());
+  ASSERT_FALSE(doc.HasParseError());
+  const auto &cols = doc[OB_EXT_K_COLUMNS];
+  ASSERT_EQ(2U, cols.Size());
+  ASSERT_EQ(1, cols[0][OB_EXT_K_FIELD_ID].GetInt());
+  ASSERT_TRUE(cols[0].HasMember("min") && cols[0].HasMember("max"));
+  EXPECT_STREQ("1992-01-02", cols[0]["min"].GetString());
+  EXPECT_STREQ("1998-12-01", cols[0]["max"].GetString());
+  EXPECT_EQ(3, cols[0][OB_EXT_K_STAT_NUM_DISTINCT].GetInt64());
+  EXPECT_EQ(2, cols[0][OB_EXT_K_STAT_NULL_COUNT].GetInt64());
+  EXPECT_STREQ("8036", cols[1]["min"].GetString());
+  EXPECT_STREQ("10561", cols[1]["max"].GetString());
+}
+
+TEST(ObExtStatisticsTest, DateBoundsAreOptionalAndValidatedAsAPair)
+{
+  const std::string schema = R"({"columns":[{"field_id":1,"ext_type":"DATE"}]})";
+  const std::string context = R"({"schema_id":0,"snapshot_id":2,"branch":"main"})";
+  struct Case {
+    const char *lower;
+    const char *upper;
+    const char *expected_lower;
+    const char *expected_upper;
+    bool historical = false;
+  };
+  const Case cases[] = {
+      {"-1", "0", "1969-12-31", "1970-01-01"},
+      {"11016", "2000-02-29", "2000-02-29", "2000-02-29"},
+      {"-719162", "2932896", "0001-01-01", "9999-12-31"},
+      {"-719163", "0", nullptr, nullptr},
+      {"0", "2932897", nullptr, nullptr},
+      {"0", "2147483648", nullptr, nullptr},
+      {"0", "10561x", nullptr, nullptr},
+      {"1999-02-29", "2000-02-29", nullptr, nullptr},
+      {"10", "9", nullptr, nullptr},
+      {"", "0", nullptr, nullptr},
+      {"0", "11016", nullptr, nullptr, true}};
+  for (const auto &test : cases) {
+    SCOPED_TRACE(std::string(test.lower) + ".." + test.upper);
+    StatisticsFile stats;
+    stats.row_count = 8;
+    stats.estimate_only = test.historical;
+    StatisticsColumn date;
+    date.field_id = 1;
+    date.minimum = test.lower;
+    date.maximum = test.upper;
+    date.ndv = 1;
+    date.null_count = 2;
+    stats.columns.push_back(date);
+    std::string output;
+    ASSERT_EQ(OB_EXT_SUCCESS, BuildStatisticsJson(stats, schema, context, output));
+    rapidjson::Document doc;
+    doc.Parse(output.data(), output.size());
+    ASSERT_FALSE(doc.HasParseError());
+    const auto &col = doc[OB_EXT_K_COLUMNS][0];
+    EXPECT_EQ(1, col[OB_EXT_K_STAT_NUM_DISTINCT].GetInt64());
+    EXPECT_EQ(2, col[OB_EXT_K_STAT_NULL_COUNT].GetInt64());
+    ASSERT_EQ(test.expected_lower != nullptr, col.HasMember("min"));
+    ASSERT_EQ(test.expected_upper != nullptr, col.HasMember("max"));
+    if (test.expected_lower != nullptr) {
+      EXPECT_STREQ(test.expected_lower, col["min"].GetString());
+      EXPECT_STREQ(test.expected_upper, col["max"].GetString());
+    }
+  }
+}
+
 TEST(ObExtStatisticsTest, CallbackUsesInheritedStatisticsAfterWritesOrExpiredHistory)
 {
   for (const char *kind : {"APPEND", "OVERWRITE", "COMPACT", "ANALYZE"}) {
